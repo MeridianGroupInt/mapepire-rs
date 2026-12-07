@@ -119,7 +119,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 # dev-dep tree minimal — we only need the `debugging` shim. Version
 # 0.20 is API-aligned with the `metrics 0.24` dep so cargo-deny's
 # multiple-versions = "deny" stays clean.
-metrics-util = { version = "0.20.4", default-features = false, features = ["debugging"] }
+metrics-util = { version = "0.21.0", default-features = false, features = ["debugging"] }
 
 # Examples shipping under examples/ — declared explicitly when they
 # depend on a non-default Cargo feature so `cargo build --examples`
