@@ -69,7 +69,7 @@ async-trait = "0.1"
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 bytes = "1.11.1"
 tracing = { version = "0.1.40", optional = true }
-metrics = { version = "0.24.6", optional = true }
+metrics = { version = "0.25.1", optional = true }
 # Optional TLS stacks — pulled by their respective feature flags above.
 # CryptoProvider features (`rustls/ring`, `rustls/aws-lc-rs`) are activated by
 # `rustls-ring` (and `rustls-tls`) or `rustls-aws-lc-rs` so consumers who opt
