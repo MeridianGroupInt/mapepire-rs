@@ -45,6 +45,10 @@ fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
+#[allow(
+    deprecated,
+    reason = "the rustls-ring feature explicitly selects the ring backend"
+)]
 fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

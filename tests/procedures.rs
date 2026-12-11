@@ -134,3 +134,80 @@ async fn test_execute_with_call_returns_output_parms() {
         "single-set must not nest as [[6,4,0]], got {json}"
     );
 }
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[tokio::test]
+async fn test_execute_with_text_out_placeholders_preserve_null_inputs() {
+    use mapepire::{OutParameter, Request};
+
+    let response = serde_json::from_value(json!({
+        "id": "placeholder",
+        "success": true,
+        "parameter_count": 5,
+        "output_parms": [
+            {"index": 2, "type": "CHAR", "value": "0"},
+            {"index": 3, "type": "VARCHAR", "value": "hello"}
+        ]
+    }))
+    .expect("CALL response");
+    let (job, recorder) = common::connect_to_mock_with_recorder(vec![response]).await;
+
+    let rows = job
+        .execute_with(
+            "CALL TESTLIB.OUT_TEXT_WITH_NULLS(?, ?, ?, ?, ?)",
+            &[
+                json!("hello"),
+                OutParameter::Text.into(),
+                OutParameter::Text.into(),
+                Value::Null, // IN
+                Value::Null, // INOUT
+            ],
+        )
+        .await
+        .expect("CALL with explicit text OUT placeholders");
+
+    let text_outputs: Vec<_> = rows
+        .output_parms()
+        .iter()
+        .map(|p| (p.index, p.value.as_ref().and_then(Value::as_str)))
+        .collect();
+    assert_eq!(text_outputs, [(2, Some("0")), (3, Some("hello"))]);
+
+    let observed = recorder.lock().expect("recorder mutex");
+    let calls: Vec<_> = observed
+        .iter()
+        .filter(|request| matches!(request, Request::PrepareSqlExecute { .. }))
+        .collect();
+    assert_eq!(calls.len(), 1);
+    let frame = serde_json::to_value(calls[0]).expect("serialize CALL");
+    assert_eq!(frame["parameters"], json!(["hello", "", "", null, null]));
+}
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[tokio::test]
+async fn test_execute_with_call_returns_hy105_without_retry() {
+    use mapepire::{Error, ErrorResponse};
+
+    let job = common::connect_to_mock(common::MockBehavior::ReturnError(ErrorResponse {
+        id: "placeholder".into(),
+        success: false,
+        sqlstate: Some("HY105".into()),
+        sqlcode: None,
+        error: Some("Parameter type not valid.".into()),
+        job: None,
+    }))
+    .await;
+
+    let error = job
+        .execute_with(
+            "CALL TESTLIB.OUT_TEXT_REPRO(?, ?, ?)",
+            &[json!("hello"), Value::Null, Value::Null],
+        )
+        .await
+        .expect_err("return the original server error from the single request");
+
+    assert!(matches!(
+        error,
+        Error::Server(ref error) if error.sqlstate.as_deref() == Some("HY105")
+    ));
+}

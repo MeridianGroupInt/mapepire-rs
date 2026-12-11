@@ -372,8 +372,9 @@ impl Job {
 
     /// Execute a parameterized SQL statement.
     ///
-    /// Stored-procedure `CALL` uses this path (no separate opcode). OUT /
-    /// INOUT values are on [`crate::Rows::output_parms`].
+    /// Stored-procedure `CALL` uses this path. Use [`crate::OutParameter::Text`]
+    /// at OUT-only text markers. Read OUT and INOUT values from
+    /// [`crate::Rows::output_parms`].
     ///
     /// # Errors
     ///
