@@ -156,6 +156,33 @@ for row in dynamic {
 omits it); call [`Job::server_version`] (`getversion`) for the daemon
 version string.
 
+### Stored procedures with text OUT parameters
+
+Use `OutParameter::Text.into()` for each OUT-only `CHAR` or `VARCHAR`
+marker. It sends the empty string that allows Mapepire server 2.3.2 to
+register the OUT parameter from the procedure metadata. Keep passing
+`serde_json::Value::Null` when an IN or INOUT argument is SQL NULL.
+
+```rust,no_run
+# async fn example(job: &mapepire::Job) -> mapepire::Result<()> {
+use mapepire::OutParameter;
+use serde_json::json;
+
+let rows = job
+    .execute_with(
+        "CALL TESTLIB.OUT_TEXT_REPRO(?, ?, ?)",
+        &[json!("hello"), OutParameter::Text.into(), OutParameter::Text.into()],
+    )
+    .await?;
+for out in rows.output_parms() {
+    if let Some(value) = &out.value {
+        println!("{}: {value}", out.index);
+    }
+}
+# Ok(())
+# }
+```
+
 ## Cargo features
 
 | Feature | Default | Purpose |
@@ -181,7 +208,7 @@ Enable `tracing` and/or `metrics` features for production observability:
 [dependencies]
 mapepire = { version = "1.0", features = ["rustls-tls", "tracing", "metrics"] }
 tracing-subscriber = "0.3"
-metrics-exporter-prometheus = "0.15"
+metrics-exporter-prometheus = "0.19"
 ```
 
 ```rust,ignore
@@ -193,6 +220,8 @@ tracing_subscriber::fmt::init();
 metrics_exporter_prometheus::PrometheusBuilder::new().install()?;
 # Ok(()) }
 ```
+
+Use a recorder that depends on `metrics` 0.25.
 
 Once installed, every `Job::execute` / `Pool::execute` / `Pool::acquire` /
 `Reserved::*` call emits the relevant spans and metrics. Both features are

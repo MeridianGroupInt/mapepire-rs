@@ -78,6 +78,38 @@ impl ExecuteOptions {
     }
 }
 
+/// OUT-only parameter placeholder for a stored-procedure `CALL`.
+///
+/// Pass one converted value at each text OUT marker when calling
+/// [`crate::Job::execute_with`] or [`Query::execute_with`]. Mapepire server
+/// 2.3.2 uses a non-null placeholder to register the actual OUT type from
+/// the procedure's parameter metadata. For IN and INOUT markers, pass
+/// the input value, including [`serde_json::Value::Null`] for SQL NULL.
+///
+/// # Example
+///
+/// ```
+/// use mapepire::OutParameter;
+/// use serde_json::{Value, json};
+///
+/// let params = [json!("hello"), OutParameter::Text.into()];
+/// assert_eq!(params, [Value::from("hello"), Value::from("")]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutParameter {
+    /// OUT-only `CHAR` or `VARCHAR`. Converts to an empty JSON string.
+    Text,
+}
+
+impl From<OutParameter> for serde_json::Value {
+    fn from(parameter: OutParameter) -> Self {
+        match parameter {
+            OutParameter::Text => Self::String(String::new()),
+        }
+    }
+}
+
 /// Own a 2-D parameter batch for one `prepare_sql_execute`.
 ///
 /// Rejects an empty outer list (invalid JSON batch). Does not flatten a
@@ -263,6 +295,9 @@ impl Query {
     }
 
     /// Execute the prepared statement with a single parameter set.
+    ///
+    /// For a stored-procedure `CALL`, use [`OutParameter::Text`] at
+    /// OUT-only text markers and read values from [`Rows::output_parms`].
     ///
     /// # Errors
     ///

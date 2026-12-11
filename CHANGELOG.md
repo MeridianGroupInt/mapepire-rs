@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `OutParameter::Text` binds OUT-only `CHAR` and `VARCHAR` parameters in
+  prepared `CALL` statements on Mapepire server 2.3.2 (OSS-20).
+
+### Changed
+
+- Updated the `metrics` facade to 0.25.1 and `metrics-util` to 0.21.0.
+  Applications using the `metrics` feature need a recorder compatible with
+  `metrics` 0.25, such as `metrics-exporter-prometheus` 0.19.
+
 ## [1.0.0] — 2026-11-14
 
 First SemVer-stable release on [crates.io](https://crates.io/crates/mapepire),

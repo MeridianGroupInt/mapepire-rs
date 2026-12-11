@@ -69,7 +69,7 @@ async-trait = "0.1"
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 bytes = "1.11.1"
 tracing = { version = "0.1.40", optional = true }
-metrics = { version = "0.24.6", optional = true }
+metrics = { version = "0.25.1", optional = true }
 # Optional TLS stacks — pulled by their respective feature flags above.
 # CryptoProvider features (`rustls/ring`, `rustls/aws-lc-rs`) are activated by
 # `rustls-ring` (and `rustls-tls`) or `rustls-aws-lc-rs` so consumers who opt
@@ -117,9 +117,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 # `Snapshotter` for the Task 13 metrics integration test
 # (`tests/metrics_smoke.rs`). `default-features = false` keeps the
 # dev-dep tree minimal — we only need the `debugging` shim. Version
-# 0.20 is API-aligned with the `metrics 0.24` dep so cargo-deny's
+# 0.21 is API-aligned with the `metrics 0.25` dep so cargo-deny's
 # multiple-versions = "deny" stays clean.
-metrics-util = { version = "0.20.4", default-features = false, features = ["debugging"] }
+metrics-util = { version = "0.21.0", default-features = false, features = ["debugging"] }
 
 # Examples shipping under examples/ — declared explicitly when they
 # depend on a non-default Cargo feature so `cargo build --examples`

@@ -39,7 +39,7 @@
 //!
 //! ## Registering a recorder
 //!
-//! Pick any [`metrics`](https://docs.rs/metrics) facade-compatible recorder.
+//! Pick a recorder compatible with [`metrics` 0.25](https://docs.rs/metrics/0.25.1).
 //! Common choices:
 //!
 //! - **Production:** `metrics-exporter-prometheus` exposes a `/metrics` HTTP endpoint that
@@ -54,7 +54,7 @@
 //! # fn install() -> Result<(), Box<dyn std::error::Error>> {
 //! // Production example with Prometheus:
 //! // [dependencies]
-//! // metrics-exporter-prometheus = "0.15"
+//! // metrics-exporter-prometheus = "0.19"
 //! //
 //! // let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
 //! // builder.install()?;

@@ -72,7 +72,7 @@ async fn pool_emits_documented_metric_names() {
     let conn = Box::pin(pool.acquire()).await.expect("acquire ok");
     drop(conn);
 
-    // Snapshot — `metrics-util` 0.20's `Snapshotter::snapshot()` returns
+    // `Snapshotter::snapshot()` returns
     // a `Snapshot`; `into_vec()` flattens to
     // `Vec<(CompositeKey, Option<Unit>, Option<SharedString>, DebugValue)>`.
     // We only need metric *names* for the existence assertions, so we

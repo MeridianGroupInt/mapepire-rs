@@ -101,4 +101,4 @@ pub use crate::protocol::{
     ClMessage, Column, ErrorResponse, IdAllocator, JobLogEntry, ParameterDetail, ParameterResult,
     QueryMetaData, QueryResult, Request, RequestId, Response,
 };
-pub use crate::query::{ExecuteOptions, Query, Row, Rows};
+pub use crate::query::{ExecuteOptions, OutParameter, Query, Row, Rows};
