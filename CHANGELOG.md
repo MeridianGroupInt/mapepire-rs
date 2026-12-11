@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-11
+
 ### Added
 
 - `OutParameter::Text` binds OUT-only `CHAR` and `VARCHAR` parameters in
   prepared `CALL` statements on Mapepire server 2.3.2 (OSS-20).
+
+### Fixed
+
+- Kept the explicit `ring` TLS backend compatible with rustls 0.23.48.
 
 ### Changed
 
@@ -912,7 +918,8 @@ harness used to validate them.
 - README badges (CI, Audit, deps.rs, MSRV from Cargo.toml, License).
 - PR template, issue templates, CODEOWNERS.
 
-[Unreleased]: https://github.com/MeridianGroupInt/mapepire-rs/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/MeridianGroupInt/mapepire-rs/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/MeridianGroupInt/mapepire-rs/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/MeridianGroupInt/mapepire-rs/compare/v1.0.0-rc.1...v1.0.0
 [1.0.0-rc.1]: https://github.com/MeridianGroupInt/mapepire-rs/compare/v0.7.2...v1.0.0-rc.1
 [0.7.2]: https://github.com/MeridianGroupInt/mapepire-rs/compare/v0.7.1...v0.7.2
