@@ -1,6 +1,9 @@
 //! Opt-in Db2 for i smoke test. See the README for fixture privileges.
 //! Do not print the connection profile or server error payloads on failure.
 
+#[path = "live_record_locks/native_wait.rs"]
+mod native_wait;
+
 use std::env::var;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +38,10 @@ async fn prepare_fixture(observer: &Job, schema: &str, table: &str) -> Probe<()>
             "CALL QSYS2.QCMDEXC('CHGPF FILE({schema}/{table}) WAITRCD(1)')"
         ))
         .await?;
+    check_journal(observer, schema, table).await
+}
+
+async fn check_journal(observer: &Job, schema: &str, table: &str) -> Probe<()> {
     let journal = format!(
         "SELECT 1 FROM TABLE(QSYS2.OBJECT_STATISTICS('{schema}','*FILE','{table}')) AS F WHERE JOURNALED='YES'"
     );
