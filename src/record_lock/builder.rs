@@ -5,8 +5,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+use super::native_wait::{self, NativeWait};
 use super::projection::Statement;
-use super::{Failure, LockColumn, LockProjection, RecordLockPool};
+use super::{Failure, Key, LockColumn, LockProjection, LockValue, RecordLockPool};
 use crate::{DaemonServer, Job, Result};
 
 const PROFILE: &str = "auto commit=false;transaction isolation=read committed;block criteria=0;prefetch=false;lazy close=false";
@@ -16,6 +17,7 @@ pub(super) struct Settings {
     pub statement: Arc<Statement>,
     pub capacity: usize,
     pub release: Duration,
+    pub native: Option<NativeWait>,
 }
 
 /// Settings for a [`RecordLockPool`].
@@ -40,6 +42,7 @@ pub struct RecordLockPoolBuilder {
     release: Duration,
     jobs: usize,
     acquire: Duration,
+    native: Option<(Duration, Vec<LockValue>)>,
 }
 
 impl RecordLockPoolBuilder {
@@ -55,6 +58,7 @@ impl RecordLockPoolBuilder {
             schema: schema.to_ascii_uppercase(),
             table: table.to_ascii_uppercase(),
             jobs: 1,
+            native: None,
             acquire: Duration::from_secs(5),
             columns,
             projection,
@@ -128,12 +132,49 @@ impl RecordLockPoolBuilder {
         self
     }
 
+    /// Opt in to a job-scoped IBM i record wait of one or two whole seconds.
+    /// Both client deadlines must allow at least two additional seconds.
+    /// Omit this option to leave the host wait unchanged.
+    ///
+    /// Reserve an existing unique row on the target base table exclusively
+    /// for verification. Supply its key in column order. The pool rejects
+    /// normal acquisitions of this key. Each build temporarily connects one
+    /// extra job to hold this row while every owner attempts the same open.
+    /// Requires catalog access, authority for job-scoped OVRDBF and DLTOVR
+    /// via QSYS2.QCMDEXC, and access to the positioned query. See the README
+    /// for timing limits and deployment checks.
+    ///
+    /// ```no_run
+    /// # async fn example(server: mapepire::DaemonServer) -> mapepire::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// use mapepire::{LockValue, RecordLockPool};
+    /// // ID 0 exists and is reserved exclusively for startup checks.
+    /// let pool = RecordLockPool::builder(server, "APP", "ITEMS", "ID")
+    ///     .native_record_wait(Duration::from_secs(1), [LockValue::integer(0)])
+    ///     .build()
+    ///     .await?;
+    /// pool.shutdown().await
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn native_record_wait(
+        mut self,
+        wait: Duration,
+        verification_key: impl IntoIterator<Item = LockValue>,
+    ) -> Self {
+        self.native = Some((wait, verification_key.into_iter().collect()));
+        self
+    }
+
     /// Connect dedicated jobs with autocommit, blocking, prefetch and lazy close
-    /// disabled and read committed isolation. Configure a shorter host record wait.
+    /// disabled and read committed isolation.
     ///
     /// # Errors
     /// Rejects custom JDBC properties, invalid identifiers, zero or overflowing
     /// capacity, timeouts outside (0, 24 hours], and failed connections.
+    /// Rejects invalid verification keys or unsafe native waits before connecting.
+    /// A failed or inconclusive startup probe prevents admission.
     ///
     /// ```no_run
     /// # async fn example(b: mapepire::RecordLockPoolBuilder) -> mapepire::Result<()> {
@@ -162,31 +203,76 @@ impl RecordLockPoolBuilder {
             self.columns,
             self.projection,
         )?);
-        let settings = Settings {
+        let native = self
+            .native
+            .map(|(wait, values)| {
+                native_wait::validate(wait, self.acquire, self.release)?;
+                let key = Key::new(&statement.columns, &values)?;
+                Ok::<_, Failure>((wait, key))
+            })
+            .transpose()?;
+        let mut settings = Settings {
             statement,
             capacity: self.capacity,
             release: self.release,
+            native: None,
         };
         let inbox = Arc::new(super::queue::Queue::new(total));
         let (stop, _) = watch::channel(());
-        let mut owners = Vec::new();
+        let mut pool = RecordLockPool {
+            columns: settings.statement.columns.clone(),
+            reserved: None,
+            inbox: Arc::downgrade(&inbox),
+            stop,
+            owners: Vec::new(),
+            acquire: self.acquire,
+        };
+        let mut jobs = Vec::new();
         for _ in 0..self.jobs {
             let job = timeout(self.acquire, Job::connect(&self.server))
                 .await
                 .map_err(|_| Failure::Timeout)??;
-            owners.push(tokio::spawn(super::owner::run(
-                job,
-                settings.clone(),
-                inbox.clone(),
-                stop.subscribe(),
-            )));
+            if native.is_some() {
+                jobs.push(job);
+            } else {
+                pool.start(job, &settings, &inbox);
+            }
         }
-        Ok(RecordLockPool {
-            columns: settings.statement.columns.clone(),
-            inbox: Arc::downgrade(&inbox),
-            stop,
-            owners,
-            acquire: self.acquire,
+        let Some((wait, key)) = native else {
+            return Ok(pool);
+        };
+        let blocker = timeout(self.acquire, Job::connect(&self.server))
+            .await
+            .map_err(|_| Failure::Timeout)??;
+
+        let file = native_wait::resolve(&blocker, &self.schema, &self.table, self.acquire).await?;
+        // Once setup can change jobs, retain ownership through cleanup even
+        // if build() is cancelled. An undelivered pool initiates shutdown.
+        let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let configured = NativeWait { file, wait };
+            configured
+                .verify(&blocker, &jobs, &settings, &key, &cancelled)
+                .await?;
+            pool.reserved = Some(key);
+            settings.native = Some(configured);
+            for job in jobs {
+                pool.start(job, &settings, &inbox);
+            }
+            Ok(pool)
         })
+        .await
+        .map_err(|_| Failure::Lost)?
+    }
+}
+
+impl RecordLockPool {
+    fn start(&mut self, job: Job, settings: &Settings, inbox: &Arc<super::queue::Queue>) {
+        self.owners.push(tokio::spawn(super::owner::run(
+            job,
+            settings.clone(),
+            inbox.clone(),
+            self.stop.subscribe(),
+        )));
     }
 }

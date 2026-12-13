@@ -2,6 +2,7 @@
 mod builder;
 mod decimal;
 mod key;
+mod native_wait;
 mod owner;
 mod projection;
 use key::Key;
@@ -40,6 +41,7 @@ use crate::{DaemonServer, RecordLockError as Failure, Result, Row};
 /// ```
 pub struct RecordLockPool {
     columns: Arc<[LockColumn]>,
+    reserved: Option<Key>,
     inbox: std::sync::Weak<queue::Queue>,
     stop: watch::Sender<()>,
     owners: Vec<JoinHandle<Result<()>>>,
@@ -130,6 +132,8 @@ impl RecordLockPool {
     /// # Errors
     /// Returns [`crate::RecordLockError`] for duplicates, queue saturation,
     /// timeout, missing records, unusable cursors and loss, or a server error.
+    /// With native record wait enabled, a confirmed host conflict and
+    /// acknowledged cleanup return [`crate::RecordLockError::Contended`].
     ///
     /// ```no_run
     /// # async fn example(pool: &mapepire::RecordLockPool) -> mapepire::Result<()> {
@@ -145,8 +149,9 @@ impl RecordLockPool {
     /// Equivalent values share a claim across all jobs until confirmed close.
     ///
     /// # Errors
-    /// Invalid values return [`crate::RecordLockError::InvalidKey`] before
-    /// queueing. Other errors are the same as for [`Self::acquire`].
+    /// Invalid values and the reserved native-wait verification key return
+    /// [`crate::RecordLockError::InvalidKey`] before queueing. Other errors are the same as for
+    /// [`Self::acquire`].
     ///
     /// ```no_run
     /// # async fn example(pool: &mapepire::RecordLockPool) -> mapepire::Result<()> {
@@ -160,6 +165,9 @@ impl RecordLockPool {
     pub async fn acquire_key(&self, values: &[LockValue]) -> Result<RecordLock> {
         let deadline = Instant::now() + self.acquire;
         let key = Key::new(&self.columns, values)?;
+        if Some(&key) == self.reserved.as_ref() {
+            return Err(Failure::InvalidKey.into());
+        }
         // Only live owners retain the queue. Last-owner loss wakes every waiter.
         let rx = self
             .inbox

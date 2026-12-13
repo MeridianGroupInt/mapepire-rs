@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Experimental `RecordLockPoolBuilder::native_record_wait` applies a
+  job-scoped IBM i wait and verifies contention on a caller-reserved row
+  before admitting any owner. Opted-in pools distinguish `Contended` from
+  client timeouts and uncertain releases. Omit the option to retain current
+  behavior.
+
 ## [1.2.0] — 2026-12-13
 
 ### Added

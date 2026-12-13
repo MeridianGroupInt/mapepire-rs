@@ -283,6 +283,72 @@ are unchanged.
   control. Check effective settings with a rollback test before relying on a
   transaction. There is no atomic transfer or XA enlistment.
 
+**Opt-in native record wait (experimental).** Omit `native_record_wait` to
+keep the host's existing setting and ordinary server errors. To opt in,
+reserve an existing unique row exclusively for startup checks on the same
+base table. Never use a business record. Coordinate concurrent builds that
+would contend on the same verification row.
+
+```rust,no_run
+# async fn edit(server: mapepire::DaemonServer) -> mapepire::Result<()> {
+use mapepire::{LockValue, RecordLockPool};
+use std::time::Duration;
+
+// The operator has provisioned ID 0 for verification only.
+let locks = RecordLockPool::builder(server, "APP", "ITEMS", "ID")
+    .max_jobs(2)
+    .max_locks_per_job(2)
+    .acquire_timeout(Duration::from_secs(4))
+    .release_timeout(Duration::from_secs(5))
+    .native_record_wait(Duration::from_secs(1), [LockValue::integer(0)])
+    .build()
+    .await?;
+let held = locks.acquire(1).await?;
+held.release().await?;
+locks.shutdown().await
+# }
+```
+
+- Supply one or two whole seconds and the verification key in column order.
+  The pool rejects that key in normal use. Both deadlines must exceed the
+  wait by at least two seconds. After queueing, an open needs at least the
+  wait plus one second remaining for the reply and failed-open close. The
+  extra second on release allows a queued sibling close. Slow hosts, networks
+  or multiple pending closes can still exhaust these margins.
+- With `.max_jobs(2)`, budget for **three** connections during every build.
+  A temporary blocker resolves the system name from `QSYS2.SYSTABLES`.
+  Each distinct job applies `OVRDBF` with `WAITRCD` and `OVRSCOPE(*JOB)` through
+  `QSYS2.QCMDEXC` before opening the table. No file attributes change.
+  Grant catalog access, permission to apply and remove the override
+  (`DLTOVR`), and authority for the exact positioned query.
+- The blocker holds the reserved row while the owners try that same query in
+  parallel. Each must return SQL0913 / SQLSTATE 57033 after at least the
+  requested wait, within the following second, with cleanup acknowledged.
+  This tests observed contention under current conditions. It cannot read
+  back an exact host setting or guarantee future timing. Every handshake,
+  setup step and cleanup has its own timeout. Allow time for all connections
+  and at least one native wait before admission.
+- A missing row, rejected command or ineffective override fails the build
+  (`NativeWaitUnverified`). The SDK releases the blocker, drains late grants
+  and removes acknowledged overrides. Uncertain cleanup reports `Lost`.
+  After admission, `Contended` means Db2 reported that conflict and the
+  failed open was closed. It does not identify a specific blocker.
+  `Timeout` is a client deadline or insufficient dispatch budget. A native
+  request can still be pending. Await `shutdown()` for acknowledged closes
+  and override removal on healthy jobs. After loss, check native clearance
+  independently before recovery. Rebuilding repeats verification.
+
+On IBM i 7.5 with Mapepire 2.5.1 and a 60-second file wait, a shared job
+without the option timed out at 4.002 s. Control release reported loss after
+5.001 s and an observer first saw clearance at 63.222 s. With a one-second
+override, three fresh shared pools reported contention in 1.240–1.266 s.
+Control release requested 350 ms into the open took 951–979 ms while the
+competitor stayed active for over 11 s. Independent reacquisition, owner reuse
+and shutdown succeeded. With separate owners the control closed in 63 ms.
+A direct same-file comparison measured 1.150 s on the configured job and
+63.015 s on an untouched job. Repeat these tests under your application
+profile and expected load.
+
 **Host validation.** On IBM i 7.5 with Mapepire 2.5.1, SQL and native writers
 verified selective release with up to 20 held cursors on one job. This is a
 single-host observation. Driver settings, commitment control and cursor
@@ -309,11 +375,14 @@ the table owner.
 Run the opt-in checks only on a test system. Set `MAPEPIRE_HOST`,
 `MAPEPIRE_USER`, `MAPEPIRE_PASSWORD` and `MAPEPIRE_LOCK_TEST_SCHEMA` to use a
 dedicated, journaled scratch library. Optional connection settings are
-`MAPEPIRE_CA` (DER), `MAPEPIRE_CONNECT_ADDRESS` and `MAPEPIRE_PORT`. The three
-ignored tests create and drop four disposable tables in total. The test
+`MAPEPIRE_CA` (DER), `MAPEPIRE_CONNECT_ADDRESS` and `MAPEPIRE_PORT`. The four
+ignored tests create and drop five disposable tables in total. The test
 profile needs authority to create, populate, read, update and drop those
 tables, run `CHGPF` through `QSYS2.QCMDEXC` to set record waits, and query
 `QSYS2.OBJECT_STATISTICS` and `QSYS2.RECORD_LOCK_INFO` for the fixtures.
+The native-wait test leaves the file wait unchanged and needs the override
+and catalog permissions above instead of `CHGPF`. It uses a synthetic reserved
+key, one or two owners, a temporary blocker, an observer and a competitor.
 Keep setup and observation privileges separate from application access.
 The tests check competing SQL updates in both release orders. An interrupted
 run may leave scratch tables. Separately verify native writers on your host.
