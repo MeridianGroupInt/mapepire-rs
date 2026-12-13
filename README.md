@@ -186,9 +186,9 @@ for out in rows.output_parms() {
 ### Independently releasable record locks
 
 Use `RecordLockPool` to keep update cursors positioned on individual records
-of **one base table with a unique INTEGER key**. The caller must ensure the
-column is unique. Use ordinary unquoted SQL identifiers. Start with a fresh
-`DaemonServer` without JDBC properties.
+of **one base table with a unique key**. Verify uniqueness and match the
+actual column types and widths. Start with a fresh `DaemonServer` without
+JDBC properties. The original single-INTEGER builder returns the full row.
 
 ```rust,no_run
 # async fn edit(server: mapepire::DaemonServer) -> mapepire::Result<()> {
@@ -211,9 +211,58 @@ locks.shutdown().await
 # }
 ```
 
+For a composite key, supply ordered columns and acquire in the same order.
+The default `LockProjection::KeysOnly` returns only the key columns.
+
+```rust,no_run
+# async fn edit(server: mapepire::DaemonServer) -> mapepire::Result<()> {
+use mapepire::{LockColumn, LockValue, RecordLockPool};
+
+let locks = RecordLockPool::builder_with_key(server, "APP", "DOCS", [
+    LockColumn::fixed_char("COMPANY", 3),
+    LockColumn::decimal("DOC#", 19, 2),
+    LockColumn::integer("SEQ"),
+    LockColumn::fixed_char("@TYPE", 1),
+])
+.build()
+.await?;
+let held = locks.acquire_key(&[
+    LockValue::character("007"),
+    LockValue::decimal("12345678901234567.01"),
+    LockValue::integer(2),
+    LockValue::character("A"),
+]).await?;
+let doc: String = held.row().get("DOC#")?;
+held.release().await?;
+locks.shutdown().await
+# }
+```
+
+- Both builders accept `.projection(LockProjection::columns(["A$B", "SEQ"]))`
+  to return exactly the named columns. The SDK checks the row shape and
+  each projected key. For omitted components it relies on your unique
+  predicate and the matching response ID. Verify protection with a competing
+  writer. A smaller projection limits exposed data but does not guarantee
+  reduced database privileges.
+- Use ordinary names matching `[A-Za-z#@$][A-Za-z0-9_#@$]*` up to 128 bytes
+  each. The SDK uppercases and quotes each name separately. Duplicate names,
+  expressions, caller-supplied quotes and wildcards are rejected.
+- Use `i32` for INTEGER. CHAR accepts printable ASCII on a single-byte,
+  case-sensitive host with ordinary space padding. Leading spaces and zeros
+  are significant. Right spaces are ignored within the declared width.
+- DECIMAL accepts plain base-ten text with an optional minus sign. Precision
+  is 1–63 and scale is 0–precision. Excess nonzero fractional digits, overflow,
+  exponent input, nulls and floats are unsupported. Equivalent scales and
+  signed zeros share a claim. **Projected DECIMAL keys are strings** with
+  the declared scale. Their original JSON digits are verified exactly.
+  Non-key columns retain ordinary query decoding.
+- Bad configuration fails before connecting. Invalid keys fail before
+  queueing. Lock rows redact debug output and conversion diagnostics.
+  Treat values you extract from the row as sensitive.
+
 Each job uses a dedicated TCP connection with read committed isolation,
 autocommit off, block criteria 0, prefetch off and lazy close off. An open uses
-a bound parameter, `FOR UPDATE` and one row per page. Reading the snapshot
+one bound parameter per key column, `FOR UPDATE` and one row per page. Reading the snapshot
 never advances the cursor. Existing queries, reservations and paging defaults
 are unchanged.
 
@@ -248,16 +297,26 @@ behavior can affect protection. Verify your deployment before relying on it.
 The tests used a one-second host wait. The deployed driver build, cursor
 metadata, PTF levels and exact daemon commit were unavailable. Independent
 native-writer, cancellation, 20-handle and disconnect trials used an external
-harness. The repository smoke test covers two SQL-held records.
+harness. Composite-key checks covered key-only and custom projections,
+including exact DECIMAL(19,2) values beyond the precision of a double and
+DECIMAL(63,31) extrema.
 
-Run the opt-in check only on a test system. Set `MAPEPIRE_HOST`,
+**Application access.** Test the exact `SELECT … FOR UPDATE` statement
+under the application profile. Selecting fewer columns only limits the data
+returned. Do not infer a minimum set of grants from a successful test using
+the table owner.
+
+Run the opt-in checks only on a test system. Set `MAPEPIRE_HOST`,
 `MAPEPIRE_USER`, `MAPEPIRE_PASSWORD` and `MAPEPIRE_LOCK_TEST_SCHEMA` to use a
 dedicated, journaled scratch library. Optional connection settings are
-`MAPEPIRE_CA` (DER), `MAPEPIRE_CONNECT_ADDRESS` and `MAPEPIRE_PORT`. The test
-creates and drops one table, sets its record wait via `CHGPF`, observes
-`QSYS2.RECORD_LOCK_INFO` and checks competing SQL updates in both orders.
-An interrupted run may leave a scratch table. Separately verify any native
-writers used on your host.
+`MAPEPIRE_CA` (DER), `MAPEPIRE_CONNECT_ADDRESS` and `MAPEPIRE_PORT`. The three
+ignored tests create and drop four disposable tables in total. The test
+profile needs authority to create, populate, read, update and drop those
+tables, run `CHGPF` through `QSYS2.QCMDEXC` to set record waits, and query
+`QSYS2.OBJECT_STATISTICS` and `QSYS2.RECORD_LOCK_INFO` for the fixtures.
+Keep setup and observation privileges separate from application access.
+The tests check competing SQL updates in both release orders. An interrupted
+run may leave scratch tables. Separately verify native writers on your host.
 
 ```sh
 cargo test --test live_record_locks -- --ignored

@@ -38,6 +38,9 @@ pub enum RecordLockError {
     /// The session ended or cleanup is uncertain. Discard all affected handles.
     #[error("lock owner lost or release uncertain")]
     Lost,
+    /// Wrong arity, type, encoding, width or decimal range for this key.
+    #[error("invalid record lock key")]
+    InvalidKey,
 }
 
 /// Crate result alias.

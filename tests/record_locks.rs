@@ -9,11 +9,17 @@ mod common;
 mod peer;
 
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[path = "record_locks/composite.rs"]
+mod composite;
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 mod tests {
     use std::time::Duration;
 
     use futures::poll;
-    use mapepire::{DaemonServer, Error, RecordLockError, RecordLockPool};
+    use mapepire::{
+        DaemonServer, Error, LockColumn, LockProjection, RecordLockError, RecordLockPool,
+    };
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use tokio::time::timeout;
@@ -63,7 +69,28 @@ mod tests {
         let mut custom = server();
         custom.jdbc_props = Some("auto commit=true".into());
         let builder = || RecordLockPool::builder(server(), "TESTLIB", "ITEMS", "K");
+        let typed = |columns: Vec<LockColumn>| {
+            RecordLockPool::builder_with_key(server(), "APP", "ITEMS", columns)
+        };
         for invalid in [
+            typed(vec![]),
+            typed(vec![LockColumn::integer("a"), LockColumn::integer("A")]),
+            typed(vec![LockColumn::decimal("D", 0, 0)]),
+            typed(vec![LockColumn::decimal("D", 64, 1)]),
+            typed(vec![LockColumn::decimal("D", 3, 4)]),
+            typed(vec![LockColumn::fixed_char("C", 0)]),
+            typed(vec![LockColumn::fixed_char("C", 32767)]),
+            typed(vec![LockColumn::integer("T.K")]),
+            typed(vec![LockColumn::integer(&"X".repeat(129))]),
+            builder().projection(LockProjection::Columns(vec![])),
+            builder().projection(LockProjection::columns(["K", "k"])),
+            builder().projection(LockProjection::columns(["*"])),
+            builder().projection(LockProjection::columns(["1column"])),
+            builder().projection(LockProjection::columns(["_column"])),
+            builder().projection(LockProjection::columns(["COUNT(K)"])),
+            builder().projection(LockProjection::columns(["K AS X"])),
+            builder().projection(LockProjection::columns([r#""K""#])),
+            builder().projection(LockProjection::columns(["K; COMMIT"])),
             builder().max_jobs(0),
             builder().max_locks_per_job(0),
             builder().max_jobs(usize::MAX),

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `RecordLockPool::builder_with_key` and `acquire_key` support ordered
+  INTEGER, fixed CHAR and exact DECIMAL keys. The new builder selects key
+  columns by default. Both builders support explicit column projections.
+  Projected DECIMAL keys are returned as exact strings.
+
+### Changed
+
+- Record-lock rows redact debug output and conversion errors. The original
+  single-INTEGER builder still selects the full row by default.
+
+### Fixed
+
+- Preserve finite `f64` values when decoding JSON produced by `serde_json`,
+  including query execution times and floating-point result columns.
+  This improves binary floating-point round trips without guaranteeing exact
+  decimal arithmetic or preserving the original spelling of JSON numbers.
+
 ## [1.1.0] — 2026-12-13
 
 ### Added

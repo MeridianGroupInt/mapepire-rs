@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
-use super::{Claim, Failure, Open, RecordLock, Result};
+use super::{Claim, Failure, Key, Open, RecordLock, Result};
 
 pub(super) struct Queue {
     pending: Mutex<VecDeque<Open>>,
-    keys: Arc<Mutex<HashSet<i32>>>,
+    keys: Arc<Mutex<HashSet<Key>>>,
     capacity: usize,
     ready: Notify,
 }
@@ -28,7 +28,7 @@ impl Queue {
 
     pub fn enqueue(
         &self,
-        key: i32,
+        key: Key,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<Result<RecordLock>>> {
         let mut pending = self.pending.lock().map_err(|_| Failure::Lost)?;
@@ -40,7 +40,7 @@ impl Queue {
         if pending.len() >= self.capacity {
             return Err(Failure::Busy.into());
         }
-        keys.insert(key);
+        keys.insert(key.clone());
         drop(keys);
         let claim = Claim {
             key,

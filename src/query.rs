@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::error::{Error, ProtocolError};
+use crate::error::{DecodeError, Error, ProtocolError};
 use crate::protocol::{
     IdAllocator, ParameterDetail, ParameterResult, QueryResult, Request, Response,
 };
@@ -1188,9 +1188,19 @@ impl Drop for Rows {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Row {
     data: serde_json::Map<String, serde_json::Value>,
+    sensitive: bool,
+}
+
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sensitive {
+            return f.write_str("Row([REDACTED])");
+        }
+        f.debug_struct("Row").field("data", &self.data).finish()
+    }
 }
 
 impl Row {
@@ -1227,14 +1237,13 @@ impl Row {
     /// # }
     /// ```
     pub fn get<T: serde::de::DeserializeOwned>(&self, column: &str) -> crate::Result<T> {
-        use crate::error::DecodeError;
         let value = self.data.get(column).ok_or_else(|| Error::Decode {
             column: Some(column.to_owned()),
             source: DecodeError::MissingColumn(column.to_owned()),
         })?;
         T::deserialize(value).map_err(|e| Error::Decode {
             column: Some(column.to_owned()),
-            source: DecodeError::Serde(e.to_string()),
+            source: self.decode_error(&e),
         })
     }
 
@@ -1273,11 +1282,10 @@ impl Row {
         &self,
         column: &str,
     ) -> Option<crate::Result<T>> {
-        use crate::error::DecodeError;
         let value = self.data.get(column)?;
         Some(T::deserialize(value).map_err(|e| Error::Decode {
             column: Some(column.to_owned()),
-            source: DecodeError::Serde(e.to_string()),
+            source: self.decode_error(&e),
         }))
     }
 
@@ -1297,7 +1305,25 @@ impl Row {
     /// values from the wire, and `from_row.rs` unit tests use this to
     /// build rows without going through the wire pipeline.
     pub(crate) fn from_map(data: serde_json::Map<String, serde_json::Value>) -> Self {
-        Self { data }
+        Self {
+            data,
+            sensitive: false,
+        }
+    }
+
+    pub(crate) fn from_lock_map(data: serde_json::Map<String, serde_json::Value>) -> Self {
+        Self {
+            data,
+            sensitive: true,
+        }
+    }
+
+    pub(crate) fn decode_error(&self, error: &serde_json::Error) -> DecodeError {
+        if self.sensitive {
+            DecodeError::Serde("lock row conversion failed".into())
+        } else {
+            DecodeError::Serde(error.to_string())
+        }
     }
 }
 

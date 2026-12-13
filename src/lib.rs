@@ -104,4 +104,6 @@ pub use crate::protocol::{
     QueryMetaData, QueryResult, Request, RequestId, Response,
 };
 pub use crate::query::{ExecuteOptions, OutParameter, Query, Row, Rows};
-pub use crate::record_lock::{RecordLock, RecordLockPool, RecordLockPoolBuilder};
+pub use crate::record_lock::{
+    LockColumn, LockProjection, LockValue, RecordLock, RecordLockPool, RecordLockPoolBuilder,
+};

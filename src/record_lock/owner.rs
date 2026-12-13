@@ -6,7 +6,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::builder::Settings;
-use super::{Claim, Close, Failure, Open, RecordLock};
+use super::projection::Statement;
+use super::{Claim, Close, Failure, Key, Open, RecordLock};
 use crate::{Error, Job, Request, Response, Result, Row, ServerError};
 
 type Inbox = Arc<super::queue::Queue>;
@@ -110,20 +111,23 @@ impl Owner {
         let id = self.job.ids().next();
         let request = Request::PrepareSqlExecute {
             id: id.clone(),
-            sql: self.settings.sql.clone(),
-            parameters: Some(vec![vec![claim.key.into()]]),
+            sql: self.settings.statement.sql.clone(),
+            parameters: Some(vec![claim.key.parameters()]),
             rows: Some(1),
             terse: None,
         };
         // The caller's deadline does not cancel the wire operation. Drain late
         // replies within a bounded grace period or discard the entire job.
-        let response = timeout_at(deadline + self.settings.release, self.job.send(request))
-            .await
-            .map_err(|_| Failure::Lost)?;
+        let response = timeout_at(
+            deadline + self.settings.release,
+            self.job.handle().send_with_frame(request),
+        )
+        .await
+        .map_err(|_| Failure::Lost)?;
         // A decode failure can include raw payload data. Discard the entire
         // session on a malformed reply rather than forwarding it to the caller.
-        let response = response.map_err(|_| Failure::Lost)?;
-        let result = positioned(response, &id, &self.settings.column, claim.key);
+        let (response, frame) = response.map_err(|_| Failure::Lost)?;
+        let result = positioned(response, &id, &self.settings.statement, &claim.key, &frame);
         match result {
             Ok(row) if !reply.is_closed() && Instant::now() < deadline => {
                 self.active.insert(id.clone(), claim);
@@ -173,7 +177,13 @@ fn open_error(sqlcode: Option<i32>, sqlstate: Option<String>) -> Error {
     .into()
 }
 
-fn positioned(response: Response, id: &str, column: &str, key: i32) -> Result<Row> {
+fn positioned(
+    response: Response,
+    id: &str,
+    statement: &Statement,
+    key: &Key,
+    frame: &[u8],
+) -> Result<Row> {
     match response {
         Response::Error(e) => Err(open_error(e.sqlcode, e.sqlstate)),
         Response::QueryResult(mut q) if q.id == id => {
@@ -186,11 +196,11 @@ fn positioned(response: Response, id: &str, column: &str, key: i32) -> Result<Ro
             if !q.has_results || q.is_done || q.data.len() != 1 {
                 return Err(Failure::NotPositioned.into());
             }
-            let data = q.data.pop().ok_or(Failure::NotPositioned)?;
-            if data.get(column).and_then(serde_json::Value::as_i64) != Some(i64::from(key)) {
+            let mut data = q.data.pop().ok_or(Failure::NotPositioned)?;
+            if !statement.verify(key, &mut data, frame) {
                 return Err(Failure::NotPositioned.into());
             }
-            Ok(Row::from_map(data))
+            Ok(Row::from_lock_map(data))
         }
         _ => Err(Failure::Lost.into()),
     }
