@@ -171,6 +171,35 @@ fn parts(company: &str, document: &str, four: bool) -> Vec<LockValue> {
     key
 }
 
+fn check_projection(
+    row: &mapepire::Row,
+    company: &str,
+    expected: i32,
+    keys_only: bool,
+    four: bool,
+) -> Probe<()> {
+    if row.try_get::<String>("CANARY").is_some() {
+        return Err("excluded column returned".into());
+    }
+    if keys_only {
+        if row.get::<String>("COMPANY")? != company
+            || row.get::<String>("DOC#")? != DOC
+            || row.try_get::<i32>("A$B").is_some()
+            || (four
+                && (row.get::<i32>("SEQ")? != 1 || row.get::<String>("@TYPE")?.trim_end() != "A"))
+        {
+            return Err("incorrect key projection".into());
+        }
+    } else if row.get::<i32>("A$B")? != expected
+        || ["COMPANY", "DOC#", "SEQ", "@TYPE"]
+            .iter()
+            .any(|name| row.try_get::<serde_json::Value>(name).is_some())
+    {
+        return Err("incorrect custom projection".into());
+    }
+    Ok(())
+}
+
 async fn composite_case(observer: &Job, schema: &str, table: &str, four: bool) -> Probe<()> {
     let target = format!("{schema}.{table}");
     prepare_fixture(observer, schema, table).await?;
@@ -223,29 +252,9 @@ async fn composite_case(observer: &Job, schema: &str, table: &str, four: bool) -
             .await?;
         let a = pool.acquire_key(&parts(first, DOC, four)).await?;
         let b = pool.acquire_key(&parts(second, DOC, four)).await?;
-        for (handle, company) in [(&a, first), (&b, second)] {
-            let row = handle.row();
-            if row.try_get::<String>("CANARY").is_some() {
-                return Err("excluded column returned".into());
-            }
-            if keys_only {
-                if row.get::<String>("COMPANY")? != company
-                    || row.get::<String>("DOC#")? != DOC
-                    || row.try_get::<i32>("A$B").is_some()
-                    || (four
-                        && (row.get::<i32>("SEQ")? != 1
-                            || row.get::<String>("@TYPE")?.trim_end() != "A"))
-                {
-                    return Err("incorrect key projection".into());
-                }
-            } else if row.get::<i32>("A$B").is_err()
-                || ["COMPANY", "DOC#", "SEQ", "@TYPE"]
-                    .iter()
-                    .any(|name| row.try_get::<serde_json::Value>(name).is_some())
-            {
-                return Err("incorrect custom projection".into());
-            }
-        }
+        // The first pass increments each company’s original value once.
+        check_projection(a.row(), first, 8, keys_only, four)?;
+        check_projection(b.row(), second, 9, keys_only, four)?;
         check_pair(observer, schema, table).await?;
         let first_sql = update(first, DOC, 1, "A");
         let second_sql = update(second, DOC, 1, "A");

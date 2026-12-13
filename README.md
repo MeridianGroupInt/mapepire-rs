@@ -299,17 +299,24 @@ metadata, PTF levels and exact daemon commit were unavailable. Independent
 native-writer, cancellation, 20-handle and disconnect trials used an external
 harness. Composite-key checks covered key-only and custom projections,
 including exact DECIMAL(19,2) values beyond the precision of a double and
-DECIMAL(63,31) extrema. Check effective privileges for your own profile.
+DECIMAL(63,31) extrema.
+
+**Application access.** Test the exact `SELECT … FOR UPDATE` statement
+under the application profile. Selecting fewer columns only limits the data
+returned. Do not infer a minimum set of grants from a successful test using
+the table owner.
 
 Run the opt-in checks only on a test system. Set `MAPEPIRE_HOST`,
 `MAPEPIRE_USER`, `MAPEPIRE_PASSWORD` and `MAPEPIRE_LOCK_TEST_SCHEMA` to use a
 dedicated, journaled scratch library. Optional connection settings are
 `MAPEPIRE_CA` (DER), `MAPEPIRE_CONNECT_ADDRESS` and `MAPEPIRE_PORT`. The three
-ignored tests create and drop four disposable tables in total. They use
-`CHGPF` to set record waits, observe `QSYS2.RECORD_LOCK_INFO` and check
-competing SQL updates in both release orders. An interrupted run may leave
-scratch tables. Separately verify any native
-writers used on your host.
+ignored tests create and drop four disposable tables in total. The test
+profile needs authority to create, populate, read, update and drop those
+tables, run `CHGPF` through `QSYS2.QCMDEXC` to set record waits, and query
+`QSYS2.OBJECT_STATISTICS` and `QSYS2.RECORD_LOCK_INFO` for the fixtures.
+Keep setup and observation privileges separate from application access.
+The tests check competing SQL updates in both release orders. An interrupted
+run may leave scratch tables. Separately verify native writers on your host.
 
 ```sh
 cargo test --test live_record_locks -- --ignored
