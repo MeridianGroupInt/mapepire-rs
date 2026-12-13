@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve finite `f64` values when decoding JSON produced by `serde_json`,
+  including query execution times and floating-point result columns.
+  This improves binary floating-point round trips without guaranteeing exact
+  decimal arithmetic or preserving the original spelling of JSON numbers.
+
 ## [1.1.0] — 2026-12-13
 
 ### Added
