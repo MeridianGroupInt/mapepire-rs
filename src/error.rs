@@ -26,7 +26,8 @@ pub enum RecordLockError {
     /// The bounded waiting queue is full.
     #[error("lock queue full")]
     Busy,
-    /// The acquisition deadline elapsed. Late replies are cleaned up by the owner.
+    /// The acquisition deadline elapsed or too little time remained to dispatch.
+    /// Late replies are cleaned up by the owner.
     #[error("acquisition timed out")]
     Timeout,
     /// The query returned no matching record.
@@ -41,6 +42,13 @@ pub enum RecordLockError {
     /// Wrong arity, type, encoding, width or decimal range for this key.
     #[error("invalid record lock key")]
     InvalidKey,
+    /// The native wait could not be applied or verified on every owner.
+    #[error("native record wait unverified")]
+    NativeWaitUnverified,
+    /// Db2 reported SQL0913 / SQLSTATE 57033 on a verified owner and
+    /// acknowledged cleanup. This does not identify a particular blocker.
+    #[error("record lock contention")]
+    Contended,
 }
 
 /// Crate result alias.

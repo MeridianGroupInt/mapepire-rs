@@ -13,6 +13,10 @@ mod peer;
 mod composite;
 
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[path = "record_locks/native_wait.rs"]
+mod native_wait;
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 mod tests {
     use std::time::Duration;
 

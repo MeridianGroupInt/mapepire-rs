@@ -57,10 +57,10 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
-                Some(close) = rx.recv() => {
-                    self.close(&close.id, close.deadline).await?;
-                    self.active.remove(&close.id);
-                    if let Some(done) = close.done {
+                Some(request) = rx.recv() => {
+                    close(&self.job, &request.id, request.deadline).await?;
+                    self.active.remove(&request.id);
+                    if let Some(done) = request.done {
                         let _ = done.send(());
                     }
                 }
@@ -72,27 +72,12 @@ impl Owner {
         rx.close();
         let deadline = Instant::now() + self.settings.release;
         for id in self.active.keys() {
-            self.close(id, deadline).await?;
+            close(&self.job, id, deadline).await?;
+        }
+        if let Some(native) = &self.settings.native {
+            native.remove(&self.job, self.settings.release).await?;
         }
         Ok(())
-    }
-
-    async fn close(&self, opening: &str, deadline: Instant) -> Result<()> {
-        let id = self.job.ids().next();
-        let request = Request::SqlClose {
-            id: id.clone(),
-            cont_id: opening.to_owned(),
-        };
-        if Instant::now() >= deadline {
-            return Err(Failure::Lost.into());
-        }
-        match timeout_at(deadline, self.job.send(request)).await {
-            Ok(Ok(Response::SqlClosed {
-                id: ack,
-                success: true,
-            })) if ack == id => Ok(()),
-            _ => Err(Failure::Lost.into()),
-        }
     }
 
     async fn open(&mut self, open: Open) -> Result<()> {
@@ -104,30 +89,32 @@ impl Owner {
         if reply.is_closed() {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || self
+                .settings
+                .native
+                .as_ref()
+                .is_some_and(|n| !n.can_dispatch(remaining))
+        {
             let _ = reply.send(Err(Failure::Timeout.into()));
             return Ok(());
         }
         let id = self.job.ids().next();
-        let request = Request::PrepareSqlExecute {
-            id: id.clone(),
-            sql: self.settings.statement.sql.clone(),
-            parameters: Some(vec![claim.key.parameters()]),
-            rows: Some(1),
-            terse: None,
-        };
         // The caller's deadline does not cancel the wire operation. Drain late
         // replies within a bounded grace period or discard the entire job.
-        let response = timeout_at(
+        let result = timeout_at(
             deadline + self.settings.release,
-            self.job.handle().send_with_frame(request),
+            position(
+                &self.job,
+                &id,
+                &self.settings.statement,
+                &claim.key,
+                self.settings.native.is_some(),
+            ),
         )
         .await
         .map_err(|_| Failure::Lost)?;
-        // A decode failure can include raw payload data. Discard the entire
-        // session on a malformed reply rather than forwarding it to the caller.
-        let (response, frame) = response.map_err(|_| Failure::Lost)?;
-        let result = positioned(response, &id, &self.settings.statement, &claim.key, &frame);
         match result {
             Ok(row) if !reply.is_closed() && Instant::now() < deadline => {
                 self.active.insert(id.clone(), claim);
@@ -145,8 +132,7 @@ impl Owner {
             // cursors. Closing just this statement cannot restore its siblings.
             Err(Error::RecordLock(Failure::Lost)) => return Err(Failure::Lost.into()),
             other => {
-                self.close(&id, Instant::now() + self.settings.release)
-                    .await?;
+                close(&self.job, &id, Instant::now() + self.settings.release).await?;
                 drop(claim);
                 let _ = reply.send(Err(other.err().unwrap_or_else(|| Failure::Timeout.into())));
             }
@@ -155,7 +141,52 @@ impl Owner {
     }
 }
 
-fn open_error(sqlcode: Option<i32>, sqlstate: Option<String>) -> Error {
+pub(super) async fn close(job: &Job, opening: &str, deadline: Instant) -> Result<()> {
+    let id = job.ids().next();
+    let request = Request::SqlClose {
+        id: id.clone(),
+        cont_id: opening.to_owned(),
+    };
+    if Instant::now() >= deadline {
+        return Err(Failure::Lost.into());
+    }
+    match timeout_at(deadline, job.send(request)).await {
+        Ok(Ok(Response::SqlClosed {
+            id: ack,
+            success: true,
+        })) if ack == id => Ok(()),
+        _ => Err(Failure::Lost.into()),
+    }
+}
+
+pub(super) async fn position(
+    job: &Job,
+    id: &str,
+    statement: &Statement,
+    key: &Key,
+    native: bool,
+) -> Result<Row> {
+    let request = Request::PrepareSqlExecute {
+        id: id.to_owned(),
+        sql: statement.sql.clone(),
+        parameters: Some(vec![key.parameters()]),
+        rows: Some(1),
+        terse: None,
+    };
+    // Decode failures may include raw payload data. Retire this job without
+    // forwarding the response to the caller.
+    let (response, frame) = job
+        .handle()
+        .send_with_frame(request)
+        .await
+        .map_err(|_| Failure::Lost)?;
+    positioned(response, id, statement, key, &frame, native)
+}
+
+fn open_error(sqlcode: Option<i32>, sqlstate: Option<String>, native: bool) -> Error {
+    if native && sqlcode == Some(-913) && sqlstate.as_deref() == Some("57033") {
+        return Failure::Contended.into();
+    }
     if sqlcode == Some(-911)
         || sqlstate
             .as_deref()
@@ -183,12 +214,15 @@ fn positioned(
     statement: &Statement,
     key: &Key,
     frame: &[u8],
+    native: bool,
 ) -> Result<Row> {
     match response {
-        Response::Error(e) => Err(open_error(e.sqlcode, e.sqlstate)),
+        Response::Error(e) if e.id == id && !e.success => {
+            Err(open_error(e.sqlcode, e.sqlstate, native))
+        }
         Response::QueryResult(mut q) if q.id == id => {
             if !q.success {
-                return Err(open_error(q.sqlcode, q.sqlstate));
+                return Err(open_error(q.sqlcode, q.sqlstate, native));
             }
             if q.has_results && q.data.is_empty() {
                 return Err(Failure::NotFound.into());
