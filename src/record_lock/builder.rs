@@ -5,15 +5,15 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::{Failure, RecordLockPool};
+use super::projection::Statement;
+use super::{Failure, LockColumn, LockProjection, RecordLockPool};
 use crate::{DaemonServer, Job, Result};
 
 const PROFILE: &str = "auto commit=false;transaction isolation=read committed;block criteria=0;prefetch=false;lazy close=false";
 
 #[derive(Clone)]
 pub(super) struct Settings {
-    pub column: String,
-    pub sql: String,
+    pub statement: Arc<Statement>,
     pub capacity: usize,
     pub release: Duration,
 }
@@ -34,32 +34,46 @@ pub struct RecordLockPoolBuilder {
     server: DaemonServer,
     schema: String,
     table: String,
-    settings: Settings,
+    columns: Vec<LockColumn>,
+    projection: Option<LockProjection>,
+    capacity: usize,
+    release: Duration,
     jobs: usize,
     acquire: Duration,
 }
 
-fn identifier(s: &str) -> bool {
-    s.len() <= 128
-        && s.starts_with(|c: char| c.is_ascii_alphabetic())
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
 impl RecordLockPoolBuilder {
-    pub(super) fn new(server: DaemonServer, schema: &str, table: &str, column: &str) -> Self {
+    pub(super) fn new(
+        server: DaemonServer,
+        schema: &str,
+        table: &str,
+        columns: Vec<LockColumn>,
+        projection: Option<LockProjection>,
+    ) -> Self {
         Self {
             server,
             schema: schema.to_ascii_uppercase(),
             table: table.to_ascii_uppercase(),
             jobs: 1,
             acquire: Duration::from_secs(5),
-            settings: Settings {
-                column: column.to_ascii_uppercase(),
-                sql: String::new(),
-                capacity: 10,
-                release: Duration::from_secs(5),
-            },
+            columns,
+            projection,
+            capacity: 10,
+            release: Duration::from_secs(5),
         }
+    }
+
+    /// Override the projection for either builder. No columns are appended.
+    ///
+    /// ```
+    /// # fn configure(b: mapepire::RecordLockPoolBuilder) {
+    /// let b = b.projection(mapepire::LockProjection::columns(["STATUS"]));
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn projection(mut self, projection: LockProjection) -> Self {
+        self.projection = Some(projection);
+        self
     }
 
     /// Number of dedicated jobs to connect eagerly (default one).
@@ -84,7 +98,7 @@ impl RecordLockPoolBuilder {
     /// ```
     #[must_use]
     pub fn max_locks_per_job(mut self, value: usize) -> Self {
-        self.settings.capacity = value;
+        self.capacity = value;
         self
     }
 
@@ -110,7 +124,7 @@ impl RecordLockPoolBuilder {
     /// ```
     #[must_use]
     pub fn release_timeout(mut self, value: Duration) -> Self {
-        self.settings.release = value;
+        self.release = value;
         self
     }
 
@@ -128,28 +142,31 @@ impl RecordLockPoolBuilder {
     /// # }
     /// ```
     pub async fn build(mut self) -> Result<RecordLockPool> {
-        let s = &mut self.settings;
         let total = self
             .jobs
-            .checked_mul(s.capacity)
+            .checked_mul(self.capacity)
             .ok_or(Failure::InvalidConfig)?;
         if total == 0
             || total > tokio::sync::Semaphore::MAX_PERMITS
-            || [self.acquire, s.release]
+            || [self.acquire, self.release]
                 .iter()
                 .any(|d| d.is_zero() || *d > Duration::from_secs(86400))
-            || ![&self.schema, &self.table, &s.column]
-                .iter()
-                .all(|name| identifier(name))
             || self.server.jdbc_props.is_some()
         {
             return Err(Failure::InvalidConfig.into());
         }
         self.server.jdbc_props = Some(PROFILE.into());
-        s.sql = format!(
-            "SELECT * FROM {}.{} WHERE {} = ? FOR UPDATE",
-            self.schema, self.table, s.column
-        );
+        let statement = Arc::new(Statement::new(
+            &self.schema,
+            &self.table,
+            self.columns,
+            self.projection,
+        )?);
+        let settings = Settings {
+            statement,
+            capacity: self.capacity,
+            release: self.release,
+        };
         let inbox = Arc::new(super::queue::Queue::new(total));
         let (stop, _) = watch::channel(());
         let mut owners = Vec::new();
@@ -159,12 +176,13 @@ impl RecordLockPoolBuilder {
                 .map_err(|_| Failure::Timeout)??;
             owners.push(tokio::spawn(super::owner::run(
                 job,
-                s.clone(),
+                settings.clone(),
                 inbox.clone(),
                 stop.subscribe(),
             )));
         }
         Ok(RecordLockPool {
+            columns: settings.statement.columns.clone(),
             inbox: Arc::downgrade(&inbox),
             stop,
             owners,

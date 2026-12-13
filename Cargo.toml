@@ -56,7 +56,7 @@ metrics = ["dep:metrics"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 # Preserve finite f64 values when parsing JSON emitted by serde_json.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 thiserror = "2"
 zeroize = { version = "1.8", features = ["derive"] }
 # Required: HTTP Basic on the WebSocket upgrade (`src/transport/handshake.rs`)

@@ -44,6 +44,7 @@ enum PendingKind {
 /// One pending correlation slot.
 struct Pending {
     reply: oneshot::Sender<Result<Response, Error>>,
+    frame: Option<oneshot::Sender<Bytes>>,
     kind: PendingKind,
 }
 use crate::transport::BoxedTransport;
@@ -63,6 +64,7 @@ struct Outbound {
     /// One-shot channel the dispatcher uses to deliver the response (or
     /// a transport/protocol error) back to the caller.
     reply: oneshot::Sender<Result<Response, Error>>,
+    frame: Option<oneshot::Sender<Bytes>>,
     /// Outstanding request kind, for live untagged ack remapping.
     kind: PendingKind,
 }
@@ -84,6 +86,26 @@ impl DispatcherHandle {
     /// pending entry is removed when the receiver drops; any response
     /// that arrives after is silently discarded.
     pub(crate) async fn send(&self, request: Request) -> crate::Result<Response> {
+        self.send_inner(request, None).await
+    }
+
+    /// Also return the correlated original frame for exact numeric checks.
+    /// Ordinary requests never retain frames or allocate a second channel.
+    pub(crate) async fn send_with_frame(
+        &self,
+        request: Request,
+    ) -> crate::Result<(Response, Bytes)> {
+        let (tx, rx) = oneshot::channel();
+        let response = self.send_inner(request, Some(tx)).await?;
+        let bytes = rx.await.map_err(|_| Error::from(TransportError::Closed))?;
+        Ok((response, bytes))
+    }
+
+    async fn send_inner(
+        &self,
+        request: Request,
+        frame: Option<oneshot::Sender<Bytes>>,
+    ) -> crate::Result<Response> {
         let id = request_id(&request).to_string();
         let kind = pending_kind(&request);
         let bytes = serde_json::to_vec(&request)
@@ -96,6 +118,7 @@ impl DispatcherHandle {
                 id,
                 bytes,
                 reply: reply_tx,
+                frame,
                 kind,
             })
             .await
@@ -289,7 +312,7 @@ async fn run(
             // New outgoing request from a caller.
             outbound = rx.recv() => {
                 match outbound {
-                    Some(Outbound { id, bytes, reply, kind }) => {
+                    Some(Outbound { id, bytes, reply, frame, kind }) => {
                         // Body of the resolved arm — runs to completion outside select!'s
                         // polling set; not subject to mid-flush cancellation.
                         if let Err(e) = transport.send(bytes).await {
@@ -311,7 +334,7 @@ async fn run(
                         // or shutdown drains. If a duplicate correlation id ever arrives,
                         // keep `in_flight` aligned with `pending.len()` and fail the
                         // displaced waiter explicitly.
-                        if let Some(displaced) = pending.insert(id, Pending { reply, kind }) {
+                        if let Some(displaced) = pending.insert(id, Pending { reply, frame, kind }) {
                             in_flight.fetch_sub(1, Ordering::Relaxed);
                             let _ = displaced.reply.send(Err(Error::Internal(
                                 "duplicate in-flight request correlation id".into(),
@@ -355,6 +378,9 @@ async fn run(
                                     } else {
                                         remap_response(slot.kind, response)
                                     };
+                                    if let Some(frame) = slot.frame {
+                                        let _ = frame.send(bytes);
+                                    }
                                     let _ = slot.reply.send(Ok(response));
                                 }
                             }
