@@ -7,7 +7,7 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::error::{DecodeError, Error};
+use crate::error::Error;
 use crate::query::Row;
 
 /// Convert one row into a typed value.
@@ -50,7 +50,7 @@ impl<T: DeserializeOwned> FromRow for T {
         let value = serde_json::Value::Object(map);
         serde_json::from_value(value).map_err(|e| Error::Decode {
             column: None,
-            source: DecodeError::Serde(e.to_string()),
+            source: row.decode_error(&e),
         })
     }
 }

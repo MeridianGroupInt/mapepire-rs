@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use mapepire::{DaemonServer, RecordLock, RecordLockPool, TlsConfig};
+use mapepire::{DaemonServer, RecordLock, RecordLockPool, RecordLockPoolBuilder, TlsConfig};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,7 +18,7 @@ pub(super) const LIMIT: Duration = Duration::from_secs(5);
 pub(super) struct Peer(WebSocketStream<TlsStream<TcpStream>>);
 
 impl Peer {
-    async fn read(&mut self, kind: &str) -> Value {
+    pub(super) async fn read(&mut self, kind: &str) -> Value {
         let message = timeout(LIMIT, self.0.next())
             .await
             .expect("wire deadline")
@@ -35,6 +35,15 @@ impl Peer {
             .send(Message::text(reply.to_string()))
             .await
             .expect("write reply");
+    }
+
+    pub(super) async fn raw_row(&mut self, request: &Value, row: &str) {
+        let id = &request["id"];
+        let frame = format!(r#"{{"id":{id},"success":true,"has_results":true,"data":[{row}]}}"#);
+        self.0
+            .send(Message::text(frame))
+            .await
+            .expect("write raw row");
     }
 
     pub(super) async fn open(&mut self, key: i32) -> Value {
@@ -94,6 +103,24 @@ impl Peer {
 pub(super) async fn fixture<const JOBS: usize>(
     capacity: Option<usize>,
 ) -> (RecordLockPool, [Peer; JOBS]) {
+    configured(|server| {
+        let mut builder = RecordLockPool::builder(server, "TESTLIB", "ITEMS", "K");
+        if let Some(cap) = capacity {
+            builder = builder
+                .max_jobs(JOBS)
+                .max_locks_per_job(cap)
+                .acquire_timeout(LIMIT)
+                .release_timeout(Duration::from_secs(1));
+        }
+
+        builder
+    })
+    .await
+}
+
+pub(super) async fn configured<const JOBS: usize>(
+    configure: impl FnOnce(DaemonServer) -> RecordLockPoolBuilder,
+) -> (RecordLockPool, [Peer; JOBS]) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (acceptor, cert) = common::mock_server::mint_localhost_tls();
     let server = DaemonServer::builder()
@@ -104,15 +131,7 @@ pub(super) async fn fixture<const JOBS: usize>(
         .tls(TlsConfig::Ca(cert))
         .build()
         .unwrap();
-    let mut builder = RecordLockPool::builder(server, "TESTLIB", "ITEMS", "K");
-    if let Some(cap) = capacity {
-        builder = builder
-            .max_jobs(JOBS)
-            .max_locks_per_job(cap)
-            .acquire_timeout(LIMIT)
-            .release_timeout(Duration::from_secs(1));
-    }
-
+    let builder = configure(server);
     let accept = async {
         let mut peers = Vec::new();
         for job in 1..=JOBS {

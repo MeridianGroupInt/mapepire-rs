@@ -1,6 +1,12 @@
 //! Dedicated positioned cursors for independent record release.
 mod builder;
+mod decimal;
+mod key;
 mod owner;
+mod projection;
+use key::Key;
+pub use key::{LockColumn, LockValue};
+pub use projection::LockProjection;
 mod queue;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -13,7 +19,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{DaemonServer, RecordLockError as Failure, Result, Row};
 
-/// Dedicated jobs for one base table with a unique INTEGER key.
+/// Dedicated jobs for one base table with a caller-verified unique key.
 ///
 /// Verify native locking with competing writers on your host first. A cursor
 /// response alone cannot prove lock ownership. Keep the pool alive while using
@@ -33,6 +39,7 @@ use crate::{DaemonServer, RecordLockError as Failure, Result, Row};
 /// # }
 /// ```
 pub struct RecordLockPool {
+    columns: Arc<[LockColumn]>,
     inbox: std::sync::Weak<queue::Queue>,
     stop: watch::Sender<()>,
     owners: Vec<JoinHandle<Result<()>>>,
@@ -41,8 +48,8 @@ pub struct RecordLockPool {
 
 // Ownership spans admission through acknowledged close, even after cancellation.
 struct Claim {
-    key: i32,
-    keys: Arc<Mutex<HashSet<i32>>>,
+    key: Key,
+    keys: Arc<Mutex<HashSet<Key>>>,
 }
 impl Drop for Claim {
     fn drop(&mut self) {
@@ -59,7 +66,7 @@ struct Open {
 
 impl RecordLockPool {
     /// Select one table and its unique INTEGER key. Use ordinary ASCII
-    /// identifiers (letters, digits and underscore, starting with a letter).
+    /// identifiers as for [`Self::builder_with_key`]. Defaults to the full row.
     ///
     /// ```
     /// # fn configure(server: mapepire::DaemonServer) {
@@ -73,7 +80,48 @@ impl RecordLockPool {
         table: &str,
         key_column: &str,
     ) -> RecordLockPoolBuilder {
-        RecordLockPoolBuilder::new(server, schema, table, key_column)
+        RecordLockPoolBuilder::new(
+            server,
+            schema,
+            table,
+            vec![LockColumn::integer(key_column)],
+            None,
+        )
+    }
+
+    /// Define the ordered columns of a unique base-table key. By default only
+    /// key columns are returned. Match the declared types and widths exactly.
+    /// Names are folded to uppercase and quoted individually. Use 1–128 ASCII
+    /// letters, digits, _, #, @ or $, starting with a letter, #, @ or $.
+    ///
+    /// ```
+    /// # fn configure(server: mapepire::DaemonServer) {
+    /// use mapepire::{LockColumn, RecordLockPool};
+    /// let builder = RecordLockPool::builder_with_key(
+    ///     server,
+    ///     "APP",
+    ///     "DOCS",
+    ///     [
+    ///         LockColumn::fixed_char("ORG", 3),
+    ///         LockColumn::decimal("DOC#", 19, 2),
+    ///     ],
+    /// );
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn builder_with_key(
+        server: DaemonServer,
+        schema: &str,
+        table: &str,
+        columns: impl IntoIterator<Item = LockColumn>,
+    ) -> RecordLockPoolBuilder {
+        RecordLockPoolBuilder::new(
+            server,
+            schema,
+            table,
+            columns.into_iter().collect(),
+            Some(LockProjection::KeysOnly),
+        )
     }
 
     /// Queue an exact-key open. The FIFO waiting queue holds one extra batch.
@@ -90,7 +138,28 @@ impl RecordLockPool {
     /// # }
     /// ```
     pub async fn acquire(&self, key: i32) -> Result<RecordLock> {
+        self.acquire_key(&[LockValue::integer(key)]).await
+    }
+
+    /// Acquire a unique key with one value per column in definition order.
+    /// Equivalent values share a claim across all jobs until confirmed close.
+    ///
+    /// # Errors
+    /// Invalid values return [`crate::RecordLockError::InvalidKey`] before
+    /// queueing. Other errors are the same as for [`Self::acquire`].
+    ///
+    /// ```no_run
+    /// # async fn example(pool: &mapepire::RecordLockPool) -> mapepire::Result<()> {
+    /// use mapepire::LockValue;
+    /// let lock = pool
+    ///     .acquire_key(&[LockValue::character("007"), LockValue::decimal("1.20")])
+    ///     .await?;
+    /// lock.release().await
+    /// # }
+    /// ```
+    pub async fn acquire_key(&self, values: &[LockValue]) -> Result<RecordLock> {
         let deadline = Instant::now() + self.acquire;
+        let key = Key::new(&self.columns, values)?;
         // Only live owners retain the queue. Last-owner loss wakes every waiter.
         let rx = self
             .inbox

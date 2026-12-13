@@ -20,6 +20,9 @@ pub enum RecordLockError {
     /// Invalid identifier, JDBC profile, capacity or timeout.
     #[error("invalid lock pool configuration")]
     InvalidConfig,
+    /// Wrong arity, type, encoding, width or decimal range for this key.
+    #[error("invalid record lock key")]
+    InvalidKey,
     /// This pool already holds or is acquiring or releasing the key.
     #[error("duplicate record lock")]
     Duplicate,

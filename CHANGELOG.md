@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `RecordLockPool::builder_with_key` and `acquire_key` support ordered
+  INTEGER, fixed CHAR and exact DECIMAL keys. The new builder selects key
+  columns by default. Both builders support explicit column projections.
+  Projected DECIMAL keys are returned as exact strings.
+
+### Changed
+
+- Record-lock rows redact debug output and conversion errors. The original
+  single-INTEGER builder still selects the full row by default.
+
 ## [1.1.0] — 2026-12-13
 
 ### Added
