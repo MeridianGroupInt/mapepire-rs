@@ -1,0 +1,239 @@
+//! Dedicated positioned cursors for independent record release.
+mod builder;
+mod owner;
+mod queue;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub use builder::RecordLockPoolBuilder;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
+
+use crate::{DaemonServer, RecordLockError as Failure, Result, Row};
+
+/// Dedicated jobs for one base table with a unique INTEGER key.
+///
+/// Verify native locking with competing writers on your host first. A cursor
+/// response alone cannot prove lock ownership. Keep the pool alive while using
+/// the handles. Dropping it initiates shutdown. No automatic reconnection.
+///
+/// ```no_run
+/// # async fn example(server: mapepire::DaemonServer) -> mapepire::Result<()> {
+/// let pool = mapepire::RecordLockPool::builder(server, "APP", "ITEMS", "ID")
+///     .build()
+///     .await?;
+/// let a = pool.acquire(1).await?;
+/// let b = pool.acquire(2).await?;
+/// let id: i32 = a.row().get("ID")?;
+/// a.release().await?;
+/// b.release().await?;
+/// pool.shutdown().await
+/// # }
+/// ```
+pub struct RecordLockPool {
+    inbox: std::sync::Weak<queue::Queue>,
+    stop: watch::Sender<()>,
+    owners: Vec<JoinHandle<Result<()>>>,
+    acquire: Duration,
+}
+
+// Ownership spans admission through acknowledged close, even after cancellation.
+struct Claim {
+    key: i32,
+    keys: Arc<Mutex<HashSet<i32>>>,
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.remove(&self.key);
+        }
+    }
+}
+struct Open {
+    claim: Claim,
+    reply: oneshot::Sender<Result<RecordLock>>,
+    deadline: Instant,
+}
+
+impl RecordLockPool {
+    /// Select one table and its unique INTEGER key. Use ordinary ASCII
+    /// identifiers (letters, digits and underscore, starting with a letter).
+    ///
+    /// ```
+    /// # fn configure(server: mapepire::DaemonServer) {
+    /// let builder = mapepire::RecordLockPool::builder(server, "APP", "ITEMS", "ID");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn builder(
+        server: DaemonServer,
+        schema: &str,
+        table: &str,
+        key_column: &str,
+    ) -> RecordLockPoolBuilder {
+        RecordLockPoolBuilder::new(server, schema, table, key_column)
+    }
+
+    /// Queue an exact-key open. The FIFO waiting queue holds one extra batch.
+    /// Dropping this future leaves cleanup of sent requests with the owner.
+    ///
+    /// # Errors
+    /// Returns [`crate::RecordLockError`] for duplicates, queue saturation,
+    /// timeout, missing records, unusable cursors and loss, or a server error.
+    ///
+    /// ```no_run
+    /// # async fn example(pool: &mapepire::RecordLockPool) -> mapepire::Result<()> {
+    /// let lock = pool.acquire(42).await?;
+    /// lock.release().await
+    /// # }
+    /// ```
+    pub async fn acquire(&self, key: i32) -> Result<RecordLock> {
+        let deadline = Instant::now() + self.acquire;
+        // Only live owners retain the queue. Last-owner loss wakes every waiter.
+        let rx = self
+            .inbox
+            .upgrade()
+            .ok_or(Failure::Lost)?
+            .enqueue(key, deadline)?;
+        let lock = timeout_at(deadline, rx)
+            .await
+            .map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::Lost)??;
+        if lock.is_lost() {
+            return Err(Failure::Lost.into());
+        }
+        Ok(lock)
+    }
+
+    /// Stop admission, close outstanding cursors and invalidate all handles.
+    ///
+    /// # Errors
+    /// Reports [`crate::RecordLockError::Lost`] if any owner or close failed.
+    ///
+    /// ```no_run
+    /// # async fn example(pool: mapepire::RecordLockPool) -> mapepire::Result<()> {
+    /// pool.shutdown().await
+    /// # }
+    /// ```
+    pub async fn shutdown(self) -> Result<()> {
+        self.stop.send_replace(());
+        let mut lost = false;
+        for task in self.owners {
+            lost |= !matches!(task.await, Ok(Ok(())));
+        }
+        if lost {
+            return Err(Failure::Lost.into());
+        }
+        Ok(())
+    }
+}
+
+struct Close {
+    id: String,
+    done: Option<oneshot::Sender<()>>,
+    deadline: Instant,
+}
+
+/// Non-cloneable positioned row, bound to a single owner generation.
+/// Drop queues best-effort cleanup. Prefer [`Self::release`] for confirmation.
+///
+/// ```no_run
+/// # async fn example(lock: mapepire::RecordLock) -> mapepire::Result<()> {
+/// let id: i32 = lock.row().get("ID")?;
+/// lock.release().await
+/// # }
+/// ```
+#[must_use = "dropping the handle schedules release"]
+pub struct RecordLock {
+    row: Row,
+    id: Option<String>,
+    closes: mpsc::UnboundedSender<Close>,
+    lost: watch::Sender<bool>,
+    limit: Duration,
+}
+
+impl RecordLock {
+    /// Opening snapshot. Reading it never advances the cursor.
+    ///
+    /// ```
+    /// # fn read(lock: &mapepire::RecordLock) -> mapepire::Result<()> {
+    /// let id: i32 = lock.row().get("ID")?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn row(&self) -> &Row {
+        &self.row
+    }
+
+    /// Whether loss has been detected. A false result is no liveness guarantee.
+    ///
+    /// ```
+    /// # fn check(lock: &mapepire::RecordLock) {
+    /// let lost = lock.is_lost();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.closes.is_closed() || *self.lost.borrow()
+    }
+
+    /// Wait for owner loss or shutdown.
+    ///
+    /// ```no_run
+    /// # async fn watch(lock: &mapepire::RecordLock) {
+    /// lock.lost().await;
+    /// # }
+    /// ```
+    pub async fn lost(&self) {
+        self.closes.closed().await;
+    }
+
+    /// Consume this handle and await an explicit close acknowledgment.
+    /// Cancellation after polling leaves the deadline and cleanup active.
+    ///
+    /// # Errors
+    /// [`crate::RecordLockError::Lost`] indicates an uncertain release or lost job.
+    ///
+    /// ```no_run
+    /// # async fn example(lock: mapepire::RecordLock) -> mapepire::Result<()> {
+    /// lock.release().await
+    /// # }
+    /// ```
+    pub async fn release(mut self) -> Result<()> {
+        let id = self.id.take().ok_or(Failure::Lost)?;
+        let deadline = Instant::now() + self.limit;
+        let (done, rx) = oneshot::channel();
+        self.closes
+            .send(Close {
+                id,
+                done: Some(done),
+                deadline,
+            })
+            .map_err(|_| Failure::Lost)?;
+        let lost = self.lost.clone();
+        // Keep the watchdog running if the caller cancels during a blocked sibling open.
+        tokio::spawn(async move {
+            if matches!(timeout_at(deadline, rx).await, Ok(Ok(()))) {
+                return Ok(());
+            }
+            lost.send_replace(true);
+            Err(Failure::Lost.into())
+        })
+        .await
+        .map_err(|_| Failure::Lost)?
+    }
+}
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = self.closes.send(Close {
+                id,
+                done: None,
+                deadline: Instant::now() + self.limit,
+            });
+        }
+    }
+}

@@ -7,6 +7,39 @@
 
 use std::time::Duration;
 
+/// Failure of a dedicated record-lock owner.
+///
+/// ```
+/// use mapepire::{Error, RecordLockError};
+/// let error = Error::from(RecordLockError::Lost);
+/// assert!(matches!(error, Error::RecordLock(RecordLockError::Lost)));
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RecordLockError {
+    /// Invalid identifier, JDBC profile, capacity or timeout.
+    #[error("invalid lock pool configuration")]
+    InvalidConfig,
+    /// This pool already holds or is acquiring or releasing the key.
+    #[error("duplicate record lock")]
+    Duplicate,
+    /// The bounded waiting queue is full.
+    #[error("lock queue full")]
+    Busy,
+    /// The acquisition deadline elapsed. Late replies are cleaned up by the owner.
+    #[error("acquisition timed out")]
+    Timeout,
+    /// The query returned no matching record.
+    #[error("record not found")]
+    NotFound,
+    /// The response did not demonstrate a cursor positioned on the requested row.
+    #[error("cursor not positioned")]
+    NotPositioned,
+    /// The session ended or cleanup is uncertain. Discard all affected handles.
+    #[error("lock owner lost or release uncertain")]
+    Lost,
+}
+
 /// Crate result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -14,6 +47,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A positioned record lock could not be acquired or released.
+    #[error("record lock: {0}")]
+    RecordLock(#[from] RecordLockError),
+
     /// Network, TLS, or WebSocket transport failure.
     #[error("transport: {0}")]
     Transport(#[source] TransportError),
