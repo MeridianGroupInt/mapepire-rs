@@ -7,7 +7,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::builder::Settings;
 use super::{Claim, Close, Failure, Open, RecordLock};
-use crate::{Job, Request, Response, Result, Row, ServerError};
+use crate::{Error, Job, Request, Response, Result, Row, ServerError};
 
 type Inbox = Arc<super::queue::Queue>;
 
@@ -82,13 +82,15 @@ impl Owner {
             id: id.clone(),
             cont_id: opening.to_owned(),
         };
-        if Instant::now() < deadline
-            && matches!(timeout_at(deadline,self.job.send(request)).await,
-            Ok(Ok(Response::SqlClosed{id:ack,success:true})) if ack==id)
-        {
-            Ok(())
-        } else {
-            Err(Failure::Lost.into())
+        if Instant::now() >= deadline {
+            return Err(Failure::Lost.into());
+        }
+        match timeout_at(deadline, self.job.send(request)).await {
+            Ok(Ok(Response::SqlClosed {
+                id: ack,
+                success: true,
+            })) if ack == id => Ok(()),
+            _ => Err(Failure::Lost.into()),
         }
     }
 
@@ -118,7 +120,10 @@ impl Owner {
         let response = timeout_at(deadline + self.settings.release, self.job.send(request))
             .await
             .map_err(|_| Failure::Lost)?;
-        let result = response.and_then(|r| positioned(r, &id, &self.settings.column, claim.key));
+        // A decode failure can include raw payload data. Discard the entire
+        // session on a malformed reply rather than forwarding it to the caller.
+        let response = response.map_err(|_| Failure::Lost)?;
+        let result = positioned(response, &id, &self.settings.column, claim.key);
         match result {
             Ok(row) if !reply.is_closed() && Instant::now() < deadline => {
                 self.active.insert(id.clone(), claim);
@@ -132,6 +137,9 @@ impl Owner {
                 // If cancellation races delivery the undelivered handle's Drop closes it.
                 let _ = reply.send(Ok(lock));
             }
+            // A transaction rollback or broken connection can destroy *all*
+            // cursors. Closing just this statement cannot restore its siblings.
+            Err(Error::RecordLock(Failure::Lost)) => return Err(Failure::Lost.into()),
             other => {
                 self.close(&id, Instant::now() + self.settings.release)
                     .await?;
@@ -143,26 +151,34 @@ impl Owner {
     }
 }
 
+fn open_error(sqlcode: Option<i32>, sqlstate: Option<String>) -> Error {
+    if sqlcode == Some(-911)
+        || sqlstate
+            .as_deref()
+            .is_some_and(|s| s.starts_with("40") || s.starts_with("08"))
+    {
+        return Failure::Lost.into();
+    }
+    ServerError {
+        message: "positioned open failed".into(),
+        sqlcode,
+        sqlstate: sqlstate.filter(|s| {
+            s.len() == 5
+                && s.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }),
+        job_name: None,
+        diagnostics: vec![],
+    }
+    .into()
+}
+
 fn positioned(response: Response, id: &str, column: &str, key: i32) -> Result<Row> {
     match response {
-        Response::Error(e) => Err(ServerError {
-            message: "positioned open failed".into(),
-            sqlcode: e.sqlcode,
-            sqlstate: e.sqlstate,
-            job_name: None,
-            diagnostics: vec![],
-        }
-        .into()),
+        Response::Error(e) => Err(open_error(e.sqlcode, e.sqlstate)),
         Response::QueryResult(mut q) if q.id == id => {
             if !q.success {
-                return Err(ServerError {
-                    message: "positioned open failed".into(),
-                    sqlcode: q.sqlcode,
-                    sqlstate: q.sqlstate,
-                    job_name: None,
-                    diagnostics: vec![],
-                }
-                .into());
+                return Err(open_error(q.sqlcode, q.sqlstate));
             }
             if q.has_results && q.data.is_empty() {
                 return Err(Failure::NotFound.into());
@@ -176,6 +192,6 @@ fn positioned(response: Response, id: &str, column: &str, key: i32) -> Result<Ro
             }
             Ok(Row::from_map(data))
         }
-        _ => Err(Failure::NotPositioned.into()),
+        _ => Err(Failure::Lost.into()),
     }
 }

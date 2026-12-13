@@ -230,13 +230,25 @@ are unchanged.
   discard all affected edits and re-read before retrying. The pool never
   reconnects or reacquires on your behalf. Rebuild it to restore lost capacity.
 - A second writer can block on your cursor. Releasing before saving leaves
-  a race. Use a separate reservation and a suitable transaction for writes
-  that must remain on one job. There is no atomic transfer or XA enlistment.
+  a race. A reservation keeps work on one job but cannot guarantee commitment
+  control. Check effective settings with a rollback test before relying on a
+  transaction. There is no atomic transfer or XA enlistment.
 
 **Host validation.** On IBM i 7.5 with Mapepire 2.5.1, SQL and native writers
 verified selective release with up to 20 held cursors on one job. This is a
 single-host observation. Driver settings, commitment control and cursor
 behavior can affect protection. Verify your deployment before relying on it.
+
+| Strategy | Observed behavior and limits |
+| --- | --- |
+| Separate reserved jobs | Two locks on two jobs. Prefer this when edits need independent transaction boundaries or the host cannot demonstrate selective release. Verify rollback first. Default writes survived rollback and SQL `BEGIN` was rejected in the probe. |
+| Positioned cursors | Verified 2, 10 and 20 locks sharing a job. Explicit true autocommit lost protection. Paging to EOF released locks under defaults, while lazy close could retain them. Use the dedicated profile and explicit close. |
+| Transaction-scoped XA | Unverified. Would require upstream support for authenticated branch association, deadlines, a transaction manager and recovery of detached work. |
+
+The tests used a one-second host wait. The deployed driver build, cursor
+metadata, PTF levels and exact daemon commit were unavailable. Independent
+native-writer, cancellation, 20-handle and disconnect trials used an external
+harness. The repository smoke test covers two SQL-held records.
 
 Run the opt-in check only on a test system. Set `MAPEPIRE_HOST`,
 `MAPEPIRE_USER`, `MAPEPIRE_PASSWORD` and `MAPEPIRE_LOCK_TEST_SCHEMA` to use a
