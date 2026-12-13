@@ -20,9 +20,6 @@ pub enum RecordLockError {
     /// Invalid identifier, JDBC profile, capacity or timeout.
     #[error("invalid lock pool configuration")]
     InvalidConfig,
-    /// Wrong arity, type, encoding, width or decimal range for this key.
-    #[error("invalid record lock key")]
-    InvalidKey,
     /// This pool already holds or is acquiring or releasing the key.
     #[error("duplicate record lock")]
     Duplicate,
@@ -41,6 +38,9 @@ pub enum RecordLockError {
     /// The session ended or cleanup is uncertain. Discard all affected handles.
     #[error("lock owner lost or release uncertain")]
     Lost,
+    /// Wrong arity, type, encoding, width or decimal range for this key.
+    #[error("invalid record lock key")]
+    InvalidKey,
 }
 
 /// Crate result alias.
