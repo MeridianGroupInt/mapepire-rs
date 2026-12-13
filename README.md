@@ -183,6 +183,86 @@ for out in rows.output_parms() {
 # }
 ```
 
+### Independently releasable record locks (unreleased)
+
+Use `RecordLockPool` to keep update cursors positioned on individual records
+of **one base table with a unique INTEGER key**. The caller must ensure the
+column is unique. Use ordinary unquoted SQL identifiers. Start with a fresh
+`DaemonServer` without JDBC properties.
+
+```rust,no_run
+# async fn edit(server: mapepire::DaemonServer) -> mapepire::Result<()> {
+use mapepire::RecordLockPool;
+use std::time::Duration;
+
+let locks = RecordLockPool::builder(server, "APP", "ITEMS", "ID")
+    .max_jobs(1)
+    .max_locks_per_job(2)
+    .acquire_timeout(Duration::from_secs(5))
+    .release_timeout(Duration::from_secs(5))
+    .build()
+    .await?;
+let first = locks.acquire(1).await?;
+let second = locks.acquire(2).await?;
+let name: String = first.row().get("NAME")?;
+first.release().await?;
+second.release().await?;
+locks.shutdown().await
+# }
+```
+
+Each job uses a dedicated TCP connection with read committed isolation,
+autocommit off, block criteria 0, prefetch off and lazy close off. An open uses
+a bound parameter, `FOR UPDATE` and one row per page. Reading the snapshot
+never advances the cursor. Existing queries, reservations and paging defaults
+are unchanged.
+
+- The defaults are one eagerly connected job, ten handles per job and five
+  seconds for acquisition and release. Size the pool for the number of edits
+  you can afford to lose together. The FIFO queue admits one additional batch
+  across the pool. A full queue returns `Busy`. Pending, held and closing keys
+  return `Duplicate` within this pool.
+- Set a bounded host record wait shorter than both deadlines. A blocked open
+  can delay a sibling close. After cancellation the owner drains the reply and
+  closes the original request. A retry can see `Duplicate` until cleanup finishes.
+- Await `release()` for a close acknowledgment. Drop schedules best-effort
+  cleanup. Watch `lost()` while editing. On disconnect or an uncertain close,
+  discard all affected edits and re-read before retrying. The pool never
+  reconnects or reacquires on your behalf. Rebuild it to restore lost capacity.
+- A second writer can block on your cursor. Releasing before saving leaves
+  a race. A reservation keeps work on one job but cannot guarantee commitment
+  control. Check effective settings with a rollback test before relying on a
+  transaction. There is no atomic transfer or XA enlistment.
+
+**Host validation.** On IBM i 7.5 with Mapepire 2.5.1, SQL and native writers
+verified selective release with up to 20 held cursors on one job. This is a
+single-host observation. Driver settings, commitment control and cursor
+behavior can affect protection. Verify your deployment before relying on it.
+
+| Strategy | Observed behavior and limits |
+| --- | --- |
+| Separate reserved jobs | Two locks on two jobs. Prefer this when edits need independent transaction boundaries or the host cannot demonstrate selective release. Verify rollback first. Default writes survived rollback and SQL `BEGIN` was rejected in the probe. |
+| Positioned cursors | Verified 2, 10 and 20 locks sharing a job. Explicit true autocommit lost protection. Paging to EOF released locks under defaults, while lazy close could retain them. Use the dedicated profile and explicit close. |
+| Transaction-scoped XA | Unverified. Would require upstream support for authenticated branch association, deadlines, a transaction manager and recovery of detached work. |
+
+The tests used a one-second host wait. The deployed driver build, cursor
+metadata, PTF levels and exact daemon commit were unavailable. Independent
+native-writer, cancellation, 20-handle and disconnect trials used an external
+harness. The repository smoke test covers two SQL-held records.
+
+Run the opt-in check only on a test system. Set `MAPEPIRE_HOST`,
+`MAPEPIRE_USER`, `MAPEPIRE_PASSWORD` and `MAPEPIRE_LOCK_TEST_SCHEMA` to use a
+dedicated, journaled scratch library. Optional connection settings are
+`MAPEPIRE_CA` (DER), `MAPEPIRE_CONNECT_ADDRESS` and `MAPEPIRE_PORT`. The test
+creates and drops one table, sets its record wait via `CHGPF`, observes
+`QSYS2.RECORD_LOCK_INFO` and checks competing SQL updates in both orders.
+An interrupted run may leave a scratch table. Separately verify any native
+writers used on your host.
+
+```sh
+cargo test --test live_record_locks -- --ignored
+```
+
 ## Cargo features
 
 | Feature | Default | Purpose |

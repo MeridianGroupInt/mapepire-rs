@@ -83,6 +83,7 @@ pub(crate) mod job_helpers;
 pub mod observability;
 pub(crate) mod pool;
 pub(crate) mod query;
+mod record_lock;
 pub(crate) mod transport;
 
 pub use crate::config::{BuilderError, DaemonServer, DaemonServerBuilder, TlsConfig};
@@ -90,7 +91,8 @@ pub use crate::config::{BuilderError, DaemonServer, DaemonServerBuilder, TlsConf
 #[cfg_attr(docsrs, doc(cfg(feature = "serde-config")))]
 pub use crate::config::{DaemonServerSpec, SpecError, TlsConfigSpec};
 pub use crate::error::{
-    DecodeError, DiagnosticItem, Error, ProtocolError, Result, ServerError, TransportError,
+    DecodeError, DiagnosticItem, Error, ProtocolError, RecordLockError, Result, ServerError,
+    TransportError,
 };
 pub use crate::executor::Executor;
 pub use crate::from_row::FromRow;
@@ -102,3 +104,4 @@ pub use crate::protocol::{
     QueryMetaData, QueryResult, Request, RequestId, Response,
 };
 pub use crate::query::{ExecuteOptions, OutParameter, Query, Row, Rows};
+pub use crate::record_lock::{RecordLock, RecordLockPool, RecordLockPoolBuilder};

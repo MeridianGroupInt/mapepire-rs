@@ -74,6 +74,11 @@ pub(crate) struct DispatcherHandle {
 }
 
 impl DispatcherHandle {
+    /// A dedicated owner must notice idle connection loss even without pending SQL.
+    pub(crate) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     /// Send a `Request`. Returns a future that resolves once the matching
     /// `Response` arrives. Dropping the future is cancellation-safe: the
     /// pending entry is removed when the receiver drops; any response
@@ -341,7 +346,15 @@ async fn run(
                                 let id = response_id(&response).to_owned();
                                 if let Some(slot) = pending.remove(&id) {
                                     in_flight.fetch_sub(1, Ordering::Relaxed);
-                                    let response = remap_response(slot.kind, response);
+                                    // Only an untagged live success can stand in for a close ack.
+                                    // A tagged pong carries no success flag after decoding.
+                                    let response = if slot.kind == PendingKind::SqlClose
+                                        && value.get("type").is_some()
+                                    {
+                                        response
+                                    } else {
+                                        remap_response(slot.kind, response)
+                                    };
                                     let _ = slot.reply.send(Ok(response));
                                 }
                             }

@@ -562,7 +562,7 @@ pub fn spawn_mock_named_with_probe(
 }
 
 /// Mint a self-signed cert for `127.0.0.1` (with SAN) and a rustls acceptor.
-fn mint_localhost_tls() -> (TlsAcceptor, Vec<u8>) {
+pub(crate) fn mint_localhost_tls() -> (TlsAcceptor, Vec<u8>) {
     mint_self_signed_tls(vec!["127.0.0.1".to_string()])
 }
 
