@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RecordLockPool` and `RecordLock` hold independent positioned update cursors
   for a unique INTEGER key on dedicated jobs. Await release for confirmation.
   A lost owner invalidates its handles. See the README for host validation,
-  connection settings and restrictions (OSS-21).
+  connection settings and restrictions.
 
 ### Fixed
 
