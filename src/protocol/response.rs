@@ -165,8 +165,8 @@ pub struct QueryResult {
     /// Omitted on a result set (`has_results` or non-empty `data`) is
     /// **not** done — mapepire-js treats missing `is_done` as falsy
     /// (`RUN_MORE_DATA_AVAILABLE`). Omitted on DML (no result set) is
-    /// done so we do not `sqlmore` / `sqlclose` a non-cursor (SQLSTATE
-    /// 24000).
+    /// done so we do not page a non-cursor. A one-shot prepared statement
+    /// still requires `sqlclose` independently of this flag.
     pub is_done: bool,
     /// Column metadata.
     #[serde(default)]

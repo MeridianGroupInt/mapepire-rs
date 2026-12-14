@@ -259,3 +259,26 @@ async fn reserved_drop_emits_trace_event_with_rolled_back() {
         "expected `rolled_back=true` field on the Reserved Drop event in captured logs:\n{logs}"
     );
 }
+
+#[cfg(all(
+    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"),
+    feature = "tracing"
+))]
+#[tokio::test]
+async fn statement_cleanup_reports_only_operation_and_outcome() {
+    let buf = capture::new_buffer();
+    let _guard = install_capture(buf.clone());
+    let (pool, _mock) = common::spawn_mock_pool(1).await;
+    Box::pin(pool.execute_with("VALUES (?)", &[serde_json::json!("private-value")]))
+        .await
+        .expect("bound result");
+    let logs = capture::dump(&buf);
+    let closes: Vec<_> = logs
+        .lines()
+        .filter(|line| line.starts_with("event: sqlclose"))
+        .collect();
+    assert_eq!(
+        closes,
+        ["event: sqlclose operation=prepare_sql_execute outcome=confirmed"]
+    );
+}

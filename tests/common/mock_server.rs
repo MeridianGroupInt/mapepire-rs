@@ -1139,6 +1139,7 @@ pub(crate) struct MockState {
     /// saturation test gates the second `acquire()` on a paused first
     /// response.
     pub(crate) pause: Option<std::time::Duration>,
+    refuse_close: bool,
 }
 
 #[allow(dead_code)]
@@ -1184,6 +1185,11 @@ pub struct MockHandle {
 
 #[allow(dead_code)]
 impl MockHandle {
+    /// Reject one close, leaving the transport connected until the client retires it.
+    pub fn refuse_next_close(&self) {
+        self.state.lock().unwrap().refuse_close = true;
+    }
+
     /// All socket ids that have appeared in the request history, sorted &
     /// deduped. Empty vec means no requests landed yet (or no connection
     /// was accepted).
@@ -1366,6 +1372,7 @@ pub fn spawn_pool_mock() -> (SocketAddr, Vec<u8>, MockHandle) {
         requests: Vec::new(),
         socket_count: 0,
         pause: None,
+        refuse_close: false,
     }));
     let handle = MockHandle {
         state: Arc::clone(&state),
@@ -1534,7 +1541,8 @@ async fn run_pool_connection<S>(
                         });
                     }
                     Request::SqlClose { id, .. } => {
-                        send_response!(Response::SqlClosed { id, success: true });
+                        let success = !std::mem::take(&mut state.lock().unwrap().refuse_close);
+                        send_response!(Response::SqlClosed { id, success });
                     }
                     other => {
                         send_response!(live_ack(&other));

@@ -53,7 +53,7 @@ impl Registry {
     }
 
     /// Return the first `Arc<Job>` in the registry that is genuinely idle:
-    /// `!is_reserved()`, `in_flight == 0`, AND `Arc::strong_count == 2` (one
+    /// `can_route()`, `in_flight == 0`, AND `Arc::strong_count == 2` (one
     /// base ref held by deadpool's internal slot + the one we just upgraded).
     ///
     /// Skips Jobs marked reserved by [`crate::Reserved`] — they are
@@ -75,7 +75,7 @@ impl Registry {
         w.retain(|wk| wk.strong_count() > 0);
         for wk in w.iter() {
             if let Some(arc) = wk.upgrade() {
-                if arc.is_reserved() {
+                if !arc.can_route() {
                     continue;
                 }
                 if arc.in_flight() == 0 && Arc::strong_count(&arc) == 2 {
@@ -87,8 +87,7 @@ impl Registry {
     }
 
     /// Return up to `limit` upgradeable Jobs sorted by `in_flight` ascending.
-    /// Skips Jobs marked reserved by [`crate::Reserved`] — they are
-    /// exclusively held and must NOT be picked for routed work.
+    /// Excludes closed dispatchers and Jobs held exclusively by [`crate::Reserved`].
     ///
     /// Garbage-collects dead `Weak` entries as a side effect (whenever this
     /// method runs — opportunistic GC is sufficient for v0.3).
@@ -104,13 +103,8 @@ impl Registry {
             w.retain(|wk| wk.strong_count() > 0);
             w.iter()
                 .filter_map(Weak::upgrade)
-                .filter_map(|arc| {
-                    if arc.is_reserved() {
-                        None
-                    } else {
-                        Some((arc.in_flight(), arc))
-                    }
-                })
+                .filter(|arc| arc.can_route())
+                .map(|arc| (arc.in_flight(), arc))
                 .collect()
         };
         live.sort_by_key(|(n, _)| *n);
