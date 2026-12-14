@@ -7,13 +7,14 @@ use tokio::time::{Instant, timeout_at};
 
 use super::builder::Settings;
 use super::projection::Statement;
-use super::{Claim, Close, Failure, Key, Open, RecordLock};
+use super::{Claim, Close, Failure, Key, Open, RecordLock, RecordLockAttempt, RecordLockOwner};
 use crate::{Error, Job, Request, Response, Result, Row, ServerError};
 
 type Inbox = Arc<super::queue::Queue>;
 
 struct Owner {
     job: Job,
+    identity: RecordLockOwner,
     settings: Settings,
     active: HashMap<String, Claim>,
     closes: mpsc::UnboundedSender<Close>,
@@ -22,6 +23,7 @@ struct Owner {
 
 pub(super) async fn run(
     job: Job,
+    identity: RecordLockOwner,
     settings: Settings,
     inbox: Inbox,
     stop: watch::Receiver<()>,
@@ -33,6 +35,7 @@ pub(super) async fn run(
     let handle = job.handle();
     let mut owner = Owner {
         job,
+        identity,
         settings,
         active: HashMap::new(),
         closes,
@@ -58,7 +61,8 @@ impl Owner {
                 biased;
                 _ = stop.changed() => break,
                 Some(request) = rx.recv() => {
-                    close(&self.job, &request.id, request.deadline).await?;
+                    let claim = self.active.get(&request.id).ok_or(Failure::Lost)?;
+                    close(&self.job, &claim.attempt, request.deadline).await?;
                     self.active.remove(&request.id);
                     if let Some(done) = request.done {
                         let _ = done.send(());
@@ -71,8 +75,8 @@ impl Owner {
         }
         rx.close();
         let deadline = Instant::now() + self.settings.release;
-        for id in self.active.keys() {
-            close(&self.job, id, deadline).await?;
+        for claim in self.active.values() {
+            close(&self.job, &claim.attempt, deadline).await?;
         }
         if let Some(native) = &self.settings.native {
             native.remove(&self.job, self.settings.release).await?;
@@ -100,7 +104,10 @@ impl Owner {
             let _ = reply.send(Err(Failure::Timeout.into()));
             return Ok(());
         }
-        let id = self.job.ids().next();
+        if !claim.attempt.dispatch(&self.identity) {
+            return Ok(());
+        }
+        let id = claim.attempt.id().to_owned();
         // The caller's deadline does not cancel the wire operation. Drain late
         // replies within a bounded grace period or discard the entire job.
         let result = timeout_at(
@@ -117,8 +124,11 @@ impl Owner {
         .map_err(|_| Failure::Lost)?;
         match result {
             Ok(row) if !reply.is_closed() && Instant::now() < deadline => {
+                claim.attempt.held();
+                let attempt = claim.attempt.clone();
                 self.active.insert(id.clone(), claim);
                 let lock = RecordLock {
+                    attempt,
                     row,
                     id: Some(id),
                     closes: self.closes.clone(),
@@ -132,7 +142,12 @@ impl Owner {
             // cursors. Closing just this statement cannot restore its siblings.
             Err(Error::RecordLock(Failure::Lost)) => return Err(Failure::Lost.into()),
             other => {
-                close(&self.job, &id, Instant::now() + self.settings.release).await?;
+                close(
+                    &self.job,
+                    &claim.attempt,
+                    Instant::now() + self.settings.release,
+                )
+                .await?;
                 drop(claim);
                 let _ = reply.send(Err(other.err().unwrap_or_else(|| Failure::Timeout.into())));
             }
@@ -141,11 +156,12 @@ impl Owner {
     }
 }
 
-pub(super) async fn close(job: &Job, opening: &str, deadline: Instant) -> Result<()> {
+pub(super) async fn close(job: &Job, opening: &RecordLockAttempt, deadline: Instant) -> Result<()> {
+    opening.closing();
     let id = job.ids().next();
     let request = Request::SqlClose {
         id: id.clone(),
-        cont_id: opening.to_owned(),
+        cont_id: opening.id().to_owned(),
     };
     if Instant::now() >= deadline {
         return Err(Failure::Lost.into());
@@ -154,7 +170,10 @@ pub(super) async fn close(job: &Job, opening: &str, deadline: Instant) -> Result
         Ok(Ok(Response::SqlClosed {
             id: ack,
             success: true,
-        })) if ack == id => Ok(()),
+        })) if ack == id => {
+            opening.closed();
+            Ok(())
+        }
         _ => Err(Failure::Lost.into()),
     }
 }

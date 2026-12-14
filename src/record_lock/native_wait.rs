@@ -9,7 +9,7 @@ use tokio::time::{Instant, timeout};
 
 use super::builder::Settings;
 use super::owner::{close, position};
-use super::{Failure, Key};
+use super::{Failure, Key, RecordLockAttempt};
 use crate::{Error, Job, Request, Response, Result};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -118,6 +118,7 @@ impl NativeWait {
         settings: &Settings,
         key: &Key,
         cancelled: &oneshot::Sender<()>,
+        attempts: &[RecordLockAttempt],
     ) -> Result<()> {
         if cancelled.is_closed() {
             return Err(UNVERIFIED.into());
@@ -142,7 +143,7 @@ impl NativeWait {
         )
         .await;
         let mut result = if changes.iter().all(Result::is_ok) && !cancelled.is_closed() {
-            self.contend(blocker, owners, settings, key, cancelled)
+            self.contend(blocker, owners, settings, key, cancelled, attempts)
                 .await
         } else if changes.iter().any(is_lost) {
             Err(Failure::Lost.into())
@@ -183,9 +184,21 @@ impl NativeWait {
         settings: &Settings,
         key: &Key,
         cancelled: &oneshot::Sender<()>,
+        attempts: &[RecordLockAttempt],
     ) -> Result<()> {
-        let id = blocker.ids().next();
-        let opening = position(blocker, &id, &settings.statement, key, true);
+        let (blocker_attempt, attempts) = attempts.split_last().ok_or(Failure::Lost)?;
+        if attempts.len() != owners.len()
+            || !blocker_attempt.dispatch(&blocker_attempt.owner().ok_or(Failure::Lost)?)
+        {
+            return Err(Failure::Lost.into());
+        }
+        let opening = position(
+            blocker,
+            blocker_attempt.id(),
+            &settings.statement,
+            key,
+            true,
+        );
         tokio::pin!(opening);
         let first = timeout(self.wait + SECOND, &mut opening).await;
         let late = first.is_err();
@@ -195,12 +208,17 @@ impl NativeWait {
                 .await
                 .map_err(|_| Failure::Lost)?,
         };
+        if is_lost(&opened) {
+            blocker_attempt.finish();
+        } else if opened.is_ok() {
+            blocker_attempt.held();
+        }
         if late
             || opened.is_err()
             || cancelled.is_closed()
             || blocker.handle().closed().now_or_never().is_some()
         {
-            close(blocker, &id, Instant::now() + settings.release).await?;
+            close(blocker, blocker_attempt, Instant::now() + settings.release).await?;
             return Err(if is_lost(&opened) {
                 Failure::Lost
             } else {
@@ -209,12 +227,17 @@ impl NativeWait {
             .into());
         }
 
-        let probes = join_all(owners.iter().map(|job| self.probe(job, settings, key)));
+        let probes = join_all(
+            owners
+                .iter()
+                .zip(attempts)
+                .map(|(job, attempt)| self.probe(job, settings, key, attempt)),
+        );
         tokio::pin!(probes);
         let finished = timeout(self.wait + SECOND, &mut probes).await;
         // Never cancel an outstanding open on timeout. Free the blocker,
         // then drain any late grants and explicitly close their opening IDs.
-        let released = close(blocker, &id, Instant::now() + settings.release).await;
+        let released = close(blocker, blocker_attempt, Instant::now() + settings.release).await;
         let on_time = finished.is_ok();
         let results = match finished {
             Ok(results) => results,
@@ -232,12 +255,25 @@ impl NativeWait {
         Ok(())
     }
 
-    async fn probe(&self, job: &Job, settings: &Settings, key: &Key) -> Result<()> {
-        let id = job.ids().next();
+    async fn probe(
+        &self,
+        job: &Job,
+        settings: &Settings,
+        key: &Key,
+        attempt: &RecordLockAttempt,
+    ) -> Result<()> {
+        if !attempt.dispatch(&attempt.owner().ok_or(Failure::Lost)?) {
+            return Err(Failure::Lost.into());
+        }
         let started = Instant::now();
-        let result = position(job, &id, &settings.statement, key, true).await;
+        let result = position(job, attempt.id(), &settings.statement, key, true).await;
         let elapsed = started.elapsed();
-        close(job, &id, Instant::now() + settings.release).await?;
+        if is_lost(&result) {
+            attempt.finish();
+        } else if result.is_ok() {
+            attempt.held();
+        }
+        close(job, attempt, Instant::now() + settings.release).await?;
         if is_lost(&result) {
             return Err(Failure::Lost.into());
         }

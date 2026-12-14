@@ -9,6 +9,10 @@ mod common;
 mod peer;
 
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[path = "record_locks/evidence.rs"]
+mod evidence;
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 #[path = "record_locks/composite.rs"]
 mod composite;
 
@@ -23,6 +27,7 @@ mod tests {
     use futures::poll;
     use mapepire::{
         DaemonServer, Error, LockColumn, LockProjection, RecordLockError, RecordLockPool,
+        RecordLockStatus as Status,
     };
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -152,12 +157,19 @@ mod tests {
             Err(Error::RecordLock(RecordLockError::Duplicate))
         ));
         let (b, opening) = sibling.acquire(&pool, 2).await;
+        let affected = a.attempt();
+        let healthy = b.attempt();
+        assert_ne!(affected.owner(), healthy.owner());
+        assert_eq!(affected.pool_id(), healthy.pool_id());
         drop(owner);
         timeout(LIMIT, a.lost())
             .await
             .expect("affected owner invalidated");
         assert!(!b.is_lost());
+        assert_eq!(affected.settled().await, Status::Unresolved);
+        assert_eq!(healthy.status(), Status::Held);
         sibling.release(b, &opening).await;
+        assert_eq!(healthy.status(), Status::Closed);
         assert!(pool.shutdown().await.is_err());
     }
 
@@ -231,12 +243,15 @@ mod tests {
     async fn test_shutdown_awaits_close_and_invalidates_live_handle() {
         let (pool, [mut peer]) = fixture(Some(1)).await;
         let (a, opening) = peer.acquire(&pool, 1).await;
+        let attempt = a.attempt();
         let mut shutdown = Box::pin(pool.shutdown());
         assert!(poll!(&mut shutdown).is_pending());
         let close = peer.close(&opening).await;
         assert!(poll!(&mut shutdown).is_pending());
+        assert_eq!(attempt.status(), Status::Closing);
         peer.send(&close, json!({"success":true})).await;
         shutdown.await.unwrap();
+        assert_eq!(attempt.status(), Status::Closed);
         assert!(a.is_lost());
         assert!(matches!(
             a.release().await,
@@ -367,6 +382,9 @@ mod tests {
             let (pool, [mut peer]) = fixture(Some(2)).await;
             let (a, opening) = peer.acquire(&pool, 1).await;
             let (b, _) = peer.acquire(&pool, 2).await;
+            let closing = a.attempt();
+            let sibling = b.attempt();
+            assert_eq!(closing.owner(), sibling.owner());
             let (result, ()) = tokio::join!(a.release(), async {
                 let close = peer.close(&opening).await;
                 if let Some(reply) = reply {
@@ -380,6 +398,8 @@ mod tests {
                 ))
             ));
             assert!(b.is_lost());
+            assert_eq!(closing.settled().await, Status::Unresolved);
+            assert_eq!(sibling.settled().await, Status::Unresolved);
             assert!(matches!(
                 b.release().await,
                 Err(Error::RecordLock(RecordLockError::Lost))

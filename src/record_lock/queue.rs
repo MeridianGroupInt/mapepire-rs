@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
-use super::{Claim, Failure, Key, Open, RecordLock, Result};
+use super::{Claim, Failure, Key, Open, RecordLock, RecordLockAttempt, Result};
 
 pub(super) struct Queue {
     pending: Mutex<VecDeque<Open>>,
@@ -30,6 +30,7 @@ impl Queue {
         &self,
         key: Key,
         deadline: Instant,
+        attempt: RecordLockAttempt,
     ) -> Result<oneshot::Receiver<Result<RecordLock>>> {
         let mut pending = self.pending.lock().map_err(|_| Failure::Lost)?;
         pending.retain(|open| !open.reply.is_closed());
@@ -43,6 +44,7 @@ impl Queue {
         keys.insert(key.clone());
         drop(keys);
         let claim = Claim {
+            attempt,
             key,
             keys: self.keys.clone(),
         };

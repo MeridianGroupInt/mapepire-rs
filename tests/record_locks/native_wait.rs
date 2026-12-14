@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::poll;
 use mapepire::{
     DaemonServer, Error, LockValue, RecordLockError as Failure, RecordLockPool,
-    RecordLockPoolBuilder,
+    RecordLockPoolBuilder, RecordLockStatus as Status,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ async fn elapse(duration: Duration) {
 }
 
 async fn probe() -> (Build, Peer, Peer, Value, Value) {
-    let (build, [mut owner, mut blocker]) = building(configure).await;
+    let (_, build, [mut owner, mut blocker]) = building(configure).await;
     catalog(&mut blocker, "ITEMS00001").await;
     command(&mut owner, APPLY).await;
     command(&mut blocker, APPLY).await;
@@ -122,17 +122,26 @@ async fn test_build_validates_before_connecting() {
 
 #[tokio::test]
 async fn test_build_rejects_unsafe_catalog_result() {
-    let (build, [_owner, mut blocker]) = building(configure).await;
+    let (startup, build, [_owner, mut blocker]) = building(configure).await;
     catalog(&mut blocker, "X) *ALL").await;
     assert!(matches!(
         finish(build).await,
         Err(Error::RecordLock(Failure::NativeWaitUnverified))
     ));
+    assert!(startup.is_finished());
+    assert_eq!(startup.probes().len(), 2);
+    assert!(
+        startup
+            .probes()
+            .iter()
+            .all(|a| a.status() == Status::NotSent)
+    );
 }
 
 #[tokio::test]
 async fn test_build_denied_override_unwinds_partial_set() {
-    let (build, [mut a, mut b, mut blocker]) = building(|s| configure(s).max_jobs(2)).await;
+    let (startup, build, [mut a, mut b, mut blocker]) =
+        building(|s| configure(s).max_jobs(2)).await;
     catalog(&mut blocker, "ITEMS00001").await;
     command(&mut blocker, APPLY).await;
     command(&mut a, APPLY).await;
@@ -148,12 +157,21 @@ async fn test_build_denied_override_unwinds_partial_set() {
         finish(build).await,
         Err(Error::RecordLock(Failure::NativeWaitUnverified))
     ));
+    assert!(startup.is_finished());
+    assert_eq!(startup.probes().len(), 3);
+    assert!(
+        startup
+            .probes()
+            .iter()
+            .all(|a| a.status() == Status::NotSent)
+    );
 }
 
 #[tokio::test]
 async fn test_build_checks_every_owner_and_rebuilds() {
     for _ in 0..2 {
-        let (build, [mut a, mut b, mut blocker]) = building(|s| configure(s).max_jobs(2)).await;
+        let (startup, build, [mut a, mut b, mut blocker]) =
+            building(|s| configure(s).max_jobs(2)).await;
         catalog(&mut blocker, "ITEMS00001").await;
         for peer in [&mut a, &mut b, &mut blocker] {
             command(peer, APPLY).await;
@@ -161,6 +179,24 @@ async fn test_build_checks_every_owner_and_rebuilds() {
         let held = blocker.grant(0).await;
         let first = a.open(0).await;
         let second = b.open(0).await;
+        assert!(!startup.is_finished());
+        let owners = startup.owners();
+        let probes = startup.probes();
+        assert_eq!(owners.len(), 3);
+        assert_eq!(probes.len(), 3);
+        for (i, open) in [first.clone(), second.clone(), held.clone()]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(owners[i].index(), i);
+            assert_eq!(owners[i].is_blocker(), i == 2);
+            assert_eq!(probes[i].owner().as_ref(), Some(&owners[i]));
+            assert_eq!(probes[i].id(), open["id"]);
+            assert_eq!(probes[i].pool_id(), startup.pool_id());
+        }
+        assert_eq!(probes[2].status(), Status::Held);
+        assert_eq!(probes[0].status(), Status::Opening);
+        assert!(!format!("{startup:?}").contains("USER"));
         elapse(WAIT).await;
         conflict(&mut a, &first).await;
         a.acknowledge(&first).await;
@@ -170,6 +206,8 @@ async fn test_build_checks_every_owner_and_rebuilds() {
         blocker.acknowledge(&held).await;
         command(&mut blocker, REMOVE).await;
         let pool = finish(build).await.unwrap();
+        assert!(startup.is_finished());
+        assert!(probes.iter().all(|a| a.status() == Status::Closed));
         assert!(matches!(
             pool.acquire(0).await,
             Err(Error::RecordLock(Failure::InvalidKey))
@@ -211,17 +249,49 @@ async fn test_build_rejects_immediate_or_late_conflict_and_drains_late_grant() {
 
 #[tokio::test]
 async fn test_build_cancelled_during_blocker_open_closes_without_probing() {
-    let (build, [mut owner, mut blocker]) = building(configure).await;
+    let (startup, build, [mut owner, mut blocker]) = building(configure).await;
     catalog(&mut blocker, "ITEMS00001").await;
     command(&mut owner, APPLY).await;
     command(&mut blocker, APPLY).await;
     let held = blocker.open(0).await;
     build.abort();
     assert!(build.await.is_err());
+    assert!(!startup.is_finished());
+    let attempts = startup.probes();
+    assert_eq!(attempts[1].status(), Status::Opening);
     blocker.positioned(&held, 0).await;
     blocker.acknowledge(&held).await;
     command(&mut blocker, REMOVE).await;
     command(&mut owner, REMOVE).await;
+    assert_eq!(
+        timeout(LIMIT, attempts[0].settled()).await.unwrap(),
+        Status::NotSent
+    );
+    assert_eq!(attempts[1].status(), Status::Closed);
+}
+
+#[tokio::test]
+async fn test_failed_build_preserves_per_probe_loss() {
+    let (startup, build, [mut owner, mut blocker]) = building(configure).await;
+    catalog(&mut blocker, "ITEMS00001").await;
+    command(&mut owner, APPLY).await;
+    command(&mut blocker, APPLY).await;
+    let held = blocker.grant(0).await;
+    let open = owner.open(0).await;
+    conflict(&mut owner, &open).await;
+    let close = owner.close(&open).await;
+    owner.send(&close, json!({"success":false})).await;
+    blocker.acknowledge(&held).await;
+    command(&mut blocker, REMOVE).await;
+    command(&mut owner, REMOVE).await;
+    assert!(matches!(
+        finish(build).await,
+        Err(Error::RecordLock(Failure::Lost))
+    ));
+    assert!(startup.is_finished());
+    let probes = startup.probes();
+    assert_eq!(probes[0].status(), Status::Unresolved);
+    assert_eq!(probes[1].status(), Status::Closed);
 }
 
 #[tokio::test]
@@ -231,7 +301,8 @@ async fn test_dispatch_refuses_insufficient_remaining_budget() {
     let mut pending = Box::pin(pool.acquire(2));
     assert!(poll!(&mut pending).is_pending());
     let open = owner.open(2).await;
-    let mut queued = Box::pin(pool.acquire(3));
+    let (refused, queued) = pool.acquire_tracked(3);
+    let mut queued = Box::pin(queued);
     assert!(poll!(&mut queued).is_pending());
     elapse(Duration::from_millis(1200)).await;
     conflict(&mut owner, &open).await;
@@ -244,6 +315,8 @@ async fn test_dispatch_refuses_insufficient_remaining_budget() {
         queued.await,
         Err(Error::RecordLock(Failure::Timeout))
     ));
+    assert_eq!(refused.status(), Status::NotSent);
+    assert!(refused.owner().is_none());
     owner.release(control, &held).await;
     let (again, open) = owner.acquire(&pool, 3).await;
     owner.release(again, &open).await;

@@ -5,6 +5,7 @@ use futures::poll;
 use mapepire::{
     DaemonServer, Error, FromRow, LockColumn as C, LockProjection, LockValue as V,
     RecordLockError as Failure, RecordLockPool as Pool, RecordLockPoolBuilder,
+    RecordLockStatus as Status,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -67,7 +68,8 @@ async fn test_keys_only_exact_order_validation_and_redaction() {
         Err(Error::RecordLock(Failure::InvalidKey))
     ));
     let values = key();
-    let (held, opening) = tokio::join!(pool.acquire_key(&values), async {
+    let (attempt, acquire) = pool.acquire_key_tracked(&values);
+    let (held, opening) = tokio::join!(acquire, async {
         let req = peer.read("prepare_sql_execute").await;
         assert_eq!(
             req["sql"],
@@ -82,6 +84,12 @@ async fn test_keys_only_exact_order_validation_and_redaction() {
         req
     });
     let held = held.unwrap();
+    assert_eq!(held.attempt().id(), attempt.id());
+    assert_eq!(attempt.status(), Status::Held);
+    let owner = attempt.owner().unwrap();
+    assert_eq!(owner.initial_job(), "000001/USER/MOCK");
+    let debug = format!("{attempt:?} {owner:?}");
+    assert!(!debug.contains("USER") && !debug.contains("12345678901234567"));
     let row = held.row();
     assert_eq!(row.get::<String>("DOC#").unwrap(), "12345678901234567.01");
     assert!(row.try_get::<String>("PRIVATE").is_none());
@@ -95,6 +103,7 @@ async fn test_keys_only_exact_order_validation_and_redaction() {
         assert!(format!("{err}").contains("lock row conversion failed"));
     }
     peer.release(held, &opening).await;
+    assert_eq!(attempt.status(), Status::Closed);
     pool.shutdown().await.unwrap();
     #[cfg(feature = "tracing")]
     assert!(!String::from_utf8_lossy(&logs.lock().unwrap()).contains("12345678901234567"));
