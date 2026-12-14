@@ -259,6 +259,12 @@ impl Job {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Both routing tiers bypass the checkout ping. Only select live,
+    /// unreserved dispatchers so deadpool gets to replace retired jobs.
+    pub(crate) fn can_route(&self) -> bool {
+        !self.is_reserved() && !self.inner.handle.is_closed()
+    }
+
     /// Whether this `Job` is currently reserved by [`crate::Reserved`].
     #[must_use]
     pub(crate) fn is_reserved(&self) -> bool {
@@ -497,30 +503,21 @@ impl Job {
         let id = self.inner.ids.next();
         let request = match params {
             None => Request::Sql {
-                id: id.clone(),
+                id,
                 sql: sql.to_owned(),
                 rows: Some(page_size),
                 parameters: None,
                 terse,
             },
             Some(params) => Request::PrepareSqlExecute {
-                id: id.clone(),
+                id,
                 sql: sql.to_owned(),
                 parameters: Some(vec![params]),
                 rows: Some(page_size),
                 terse,
             },
         };
-        let resp = self.send(request).await?;
-        match resp {
-            Response::QueryResult(q) if q.id == id => Ok(crate::query::Rows::new(
-                q,
-                self.inner.handle.clone(),
-                page_size,
-            )),
-            Response::Error(e) => Err(crate::job_helpers::server_error(e)),
-            ref other => Err(crate::job_helpers::unexpected(other)),
-        }
+        crate::Rows::execute(self.handle(), request, page_size).await
     }
 
     /// Execute every parameter set in **one** `prepare_sql_execute`.
@@ -592,22 +589,13 @@ impl Job {
         let terse = opts.terse_on_wire();
         let id = self.inner.ids.next();
         let request = Request::PrepareSqlExecute {
-            id: id.clone(),
+            id,
             sql: sql.to_owned(),
             parameters: Some(parameters),
             rows: Some(page_size),
             terse,
         };
-        let resp = self.send(request).await?;
-        let result = match resp {
-            Response::QueryResult(q) if q.id == id => Ok(crate::query::Rows::new(
-                q,
-                self.inner.handle.clone(),
-                page_size,
-            )),
-            Response::Error(e) => Err(crate::job_helpers::server_error(e)),
-            ref other => Err(crate::job_helpers::unexpected(other)),
-        };
+        let result = crate::Rows::execute(self.handle(), request, page_size).await;
         #[cfg(feature = "metrics")]
         record_execute_latency(start);
         result
@@ -616,7 +604,8 @@ impl Job {
     /// Prepare a SQL statement for repeated execution.
     ///
     /// Live daemons often reply `{id, success:true}` with no `cont_id`.
-    /// That is not a failure: the returned [`crate::Query`] caches
+    /// The client closes the original statement by request id before
+    /// returning a [`crate::Query`] that caches
     /// `sql` on the client and [`crate::Query::execute_with`] sends
     /// `prepare_sql_execute`. When the daemon does return a `cont_id`,
     /// execute uses that handle.
@@ -648,42 +637,7 @@ impl Job {
         tracing::instrument(skip(self), fields(job_id = %self.inner.initial_job, sql = %sql))
     )]
     pub async fn prepare(&self, sql: &str) -> crate::Result<crate::Query> {
-        let id = self.inner.ids.next();
-        let resp = self
-            .send(Request::PrepareSql {
-                id: id.clone(),
-                sql: sql.to_owned(),
-                terse: None,
-            })
-            .await?;
-        match resp {
-            Response::PreparedStatement {
-                id: got, cont_id, ..
-            } if got == id => {
-                let handle = if cont_id.is_empty() {
-                    None
-                } else {
-                    Some(cont_id)
-                };
-                Ok(crate::query::Query::new(
-                    handle,
-                    sql.to_owned(),
-                    self.inner.handle.clone(),
-                    Arc::clone(self.ids()),
-                ))
-            }
-            // Dispatcher remaps PrepareSql + Pong to PreparedStatement with
-            // an empty handle; keep Pong as a fallback so a missed remap
-            // still succeeds as a client-side Query.
-            Response::Pong { id: got } if got == id => Ok(crate::query::Query::new(
-                None,
-                sql.to_owned(),
-                self.inner.handle.clone(),
-                Arc::clone(self.ids()),
-            )),
-            Response::Error(e) => Err(crate::job_helpers::server_error(e)),
-            ref other => Err(crate::job_helpers::unexpected(other)),
-        }
+        crate::Query::prepare(self.handle(), Arc::clone(self.ids()), sql.to_owned()).await
     }
 
     /// Round-trip a `ping` to the daemon. Returns the ping RTT.

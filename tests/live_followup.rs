@@ -71,6 +71,7 @@ async fn test_execute_with_sends_prepare_sql_execute() {
         .filter(|r| matches!(r, Request::PrepareSqlExecute { .. }))
         .collect();
     assert_eq!(bound.len(), 1, "full trace: {observed:?}");
+    assert_one_shot_closes(&observed);
     match bound[0] {
         Request::PrepareSqlExecute {
             sql,
@@ -395,16 +396,11 @@ async fn test_prepare_without_cont_id_then_two_execute_with() {
             .any(|r| matches!(r, Request::Execute { .. })),
         "no server handle, so no execute opcode: {observed:?}"
     );
-    assert!(
-        !observed
-            .iter()
-            .any(|r| matches!(r, Request::SqlClose { .. })),
-        "no cursor to close: {observed:?}"
-    );
+    assert_one_shot_closes(&observed);
 }
 
 /// Live prepare (no `cont_id`) + `Query::execute_opts` sends
-/// `prepare_sql_execute` with the requested page size and skips `sqlclose`.
+/// `prepare_sql_execute` with the requested page size and closes each execution.
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 #[tokio::test]
 async fn test_prepare_without_cont_id_execute_opts_sends_rows() {
@@ -476,10 +472,26 @@ async fn test_prepare_without_cont_id_execute_opts_sends_rows() {
             .any(|r| matches!(r, Request::Execute { .. })),
         "no server handle, so no execute opcode: {observed:?}"
     );
-    assert!(
-        !observed
-            .iter()
-            .any(|r| matches!(r, Request::SqlClose { .. })),
-        "no cursor to close: {observed:?}"
+    assert_one_shot_closes(&observed);
+}
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+fn assert_one_shot_closes(requests: &[mapepire::protocol::Request]) {
+    use mapepire::protocol::Request;
+    let mut opened = vec![];
+    let mut closed = vec![];
+    for request in requests {
+        match request {
+            Request::PrepareSqlExecute { id, .. } | Request::PrepareSql { id, .. } => {
+                opened.push(id);
+            }
+            Request::SqlClose { cont_id, .. } => closed.push(cont_id),
+            _ => {}
+        }
+    }
+    assert_ne!(opened, Vec::<&String>::new());
+    assert_eq!(
+        closed, opened,
+        "each one-shot must close its own opening id exactly once"
     );
 }

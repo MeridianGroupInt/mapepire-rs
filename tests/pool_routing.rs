@@ -279,3 +279,17 @@ async fn acquire_waits_for_routed_refs_and_unreserves_on_timeout() {
         .expect("re-acquire after UnreserveOnCancel");
     drop(conn);
 }
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[tokio::test]
+async fn refused_close_replaces_only_job_on_next_call_without_replay() {
+    let (pool, mock) = common::spawn_mock_pool(1).await;
+    mock.refuse_next_close();
+    let result = Box::pin(pool.execute_with("VALUES (?)", &[serde_json::json!(1)])).await;
+    assert!(matches!(result, Err(mapepire::Error::Transport(_))));
+    Box::pin(pool.execute("VALUES 2"))
+        .await
+        .expect("fresh connection");
+    assert_eq!(mock.open_socket_count(), 2);
+    assert_eq!(mock.observed_sql(), ["VALUES (?)", "VALUES 2"]);
+}

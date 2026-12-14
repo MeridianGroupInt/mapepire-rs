@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::error::{DecodeError, Error, ProtocolError};
+use crate::error::{DecodeError, Error, ProtocolError, TransportError};
 use crate::protocol::{
     IdAllocator, ParameterDetail, ParameterResult, QueryResult, Request, Response,
 };
@@ -131,25 +131,163 @@ pub(crate) fn owned_parameter_sets(
 /// after local `let` statements (clippy `items_after_statements`).
 struct StreamState {
     rows: std::vec::IntoIter<serde_json::Map<String, serde_json::Value>>,
-    cont_id: Option<String>,
+    cursor: Cursor,
     done: bool,
-    handle: DispatcherHandle,
     ids: Arc<IdAllocator>,
     page_size: u32,
 }
 
-impl Drop for StreamState {
+/// One owner follows a request from queue admission through the last fetch.
+/// EOF releases ordinary result sets, but never a one-shot prepared statement.
+#[derive(Debug)]
+struct Cursor {
+    handle: DispatcherHandle,
+    opening: Option<String>,
+    operation: Option<&'static str>,
+}
+
+type Reply = tokio::sync::oneshot::Receiver<crate::Result<Response>>;
+
+/// Only the in-flight future owns the receiver. Keeping it out of Rows
+/// preserves the public type's unwind-safety traits.
+struct PendingReply<'a> {
+    cursor: &'a mut Cursor,
+    reply: Option<Reply>,
+}
+
+impl Drop for PendingReply<'_> {
     fn drop(&mut self) {
-        // If the stream was dropped mid-iteration with the cursor still
-        // open, fire a best-effort sqlclose. `done` is set when the
-        // server reports `is_done = true` (see `unfold` body), so we
-        // skip the close in the natural-exhaustion path. `cont_id` here
-        // is the opening request id.
-        if !self.done
-            && let Some(cont_id) = self.cont_id.take()
-        {
-            spawn_close(self.handle.clone(), cont_id);
+        if let Some(reply) = self.reply.take() {
+            drop(self.cursor.start_close(Some(reply)));
         }
+    }
+}
+
+fn query_failure(q: QueryResult) -> Error {
+    crate::job_helpers::server_error(crate::protocol::ErrorResponse {
+        id: q.id,
+        success: false,
+        error: q.error,
+        sqlcode: q.sqlcode,
+        sqlstate: q.sqlstate,
+        job: q.metadata.job,
+    })
+}
+
+impl Cursor {
+    fn new(handle: DispatcherHandle) -> Self {
+        Self {
+            handle,
+            opening: None,
+            operation: None,
+        }
+    }
+
+    async fn send(&mut self, request: Request) -> crate::Result<Response> {
+        let opening = match &request {
+            Request::PrepareSql { id, .. } => Some(("prepare_sql", id.clone())),
+            Request::PrepareSqlExecute { id, .. } => Some(("prepare_sql_execute", id.clone())),
+            _ => None,
+        };
+        let reply = self.handle.enqueue(request, None).await?;
+        if let Some((operation, id)) = opening {
+            self.operation = Some(operation);
+            self.opening = Some(id);
+        }
+        // If cancelled, transfer the pending reply to cleanup before the
+        // cursor drops so that close cannot overtake an execute or fetch.
+        let mut pending = PendingReply {
+            cursor: self,
+            reply: None,
+        };
+        let response = pending.reply.insert(reply).await;
+        pending.reply = None;
+        response.map_err(|_| TransportError::Closed)?
+    }
+
+    async fn fetch(&mut self, request: Request) -> crate::Result<QueryResult> {
+        // The dispatcher only delivers a response matching this request id.
+        match self.send(request).await? {
+            Response::QueryResult(q) if q.success => Ok(q),
+            Response::QueryResult(q) => Err(query_failure(q)),
+            Response::Error(e) => Err(crate::job_helpers::server_error(e)),
+            other => Err(crate::job_helpers::unexpected(&other)),
+        }
+    }
+
+    /// A detached task owns the sole close even if the awaiting caller
+    /// is dropped. A missing, refused or malformed ack retires the job.
+    fn start_close(
+        &mut self,
+        pending: Option<Reply>,
+    ) -> Option<tokio::task::JoinHandle<crate::Result<()>>> {
+        let cont_id = self.opening.take()?;
+        let handle = self.handle.clone();
+        let Some(operation) = self.operation else {
+            spawn_close(handle, cont_id);
+            return None;
+        };
+        Some(handle.runtime.clone().spawn(async move {
+            let close = async {
+                let mut cont_id = cont_id;
+                if let Some(reply) = pending
+                    && let Ok(Ok(Response::PreparedStatement {
+                        success: true, cont_id: explicit, ..
+                    })) = reply.await
+                    && operation == "prepare_sql" && !explicit.is_empty()
+                {
+                    cont_id = explicit;
+                }
+                let id = format!("close-{cont_id}");
+                let request = Request::SqlClose { id: id.clone(), cont_id };
+                matches!(handle.send(request).await,
+                    Ok(Response::SqlClosed { id: ack, success: true }) if ack == id)
+            };
+            if matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), close).await,
+                Ok(true)
+            ) {
+                #[cfg(feature = "tracing")]
+                tracing::debug!(target: "mapepire::statement", operation = operation, outcome = "confirmed", "sqlclose");
+                Ok(())
+            } else {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(target: "mapepire::statement", operation = operation, outcome = "failed", "sqlclose");
+                handle.retire().await;
+                Err(TransportError::Closed.into())
+            }
+        }))
+    }
+
+    async fn close(&mut self) -> crate::Result<()> {
+        if let Some(close) = self.start_close(None) {
+            close.await.map_err(|_| TransportError::Closed)??;
+        }
+        Ok(())
+    }
+
+    async fn page(&mut self, request: Request) -> crate::Result<QueryResult> {
+        let page = self.fetch(request).await;
+        match &page {
+            Ok(q) if !q.is_done => {
+                if self.opening.is_none() {
+                    self.opening = q.cursor_handle().map(str::to_owned);
+                }
+            }
+            Ok(_) if self.operation.is_none() => self.opening = None,
+            Ok(_) => self.close().await?,
+            Err(_) => {
+                // Preserve the SQL or decode failure even if cleanup also fails.
+                let _ = self.close().await;
+            }
+        }
+        page
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        drop(self.start_close(None));
     }
 }
 
@@ -205,23 +343,49 @@ pub struct Query {
 }
 
 impl Query {
-    /// Create a new `Query` from a prepare ack, a clone of the
-    /// connection's [`DispatcherHandle`], and the job's [`IdAllocator`].
-    ///
-    /// `cont_id` is `None` when the live daemon acked prepare without a
-    /// server handle; execute then sends `prepare_sql_execute`.
-    pub(crate) fn new(
-        cont_id: Option<String>,
-        sql: String,
+    pub(crate) async fn prepare(
         handle: DispatcherHandle,
         ids: Arc<IdAllocator>,
-    ) -> Self {
-        Self {
-            cont_id,
+        sql: String,
+    ) -> crate::Result<Self> {
+        let request = Request::PrepareSql {
+            id: ids.next(),
+            sql: sql.clone(),
+            terse: None,
+        };
+        let mut cursor = Cursor::new(handle.clone());
+        let result = match cursor.send(request).await {
+            Ok(Response::PreparedStatement {
+                success: true,
+                cont_id,
+                ..
+            }) if !cont_id.is_empty() => {
+                // This handle is deliberately reusable. Only Query::drop owns it.
+                cursor.opening = None;
+                Some(cont_id)
+            }
+            Ok(Response::PreparedStatement { success: true, .. }) => {
+                // A bare ack still registered the opening id. Fallback executions
+                // use fresh ids, so this original statement won't be used again.
+                cursor.close().await?;
+                None
+            }
+            other => {
+                let _ = cursor.close().await;
+                return Err(match other {
+                    Err(e) => e,
+                    Ok(Response::Error(e)) => crate::job_helpers::server_error(e),
+                    Ok(Response::QueryResult(q)) if !q.success => query_failure(q),
+                    Ok(other) => crate::job_helpers::unexpected(&other),
+                });
+            }
+        };
+        Ok(Self {
+            cont_id: result,
             sql,
             handle,
             ids,
-        }
+        })
     }
 
     fn server_handle(&self) -> Option<&str> {
@@ -381,35 +545,29 @@ impl Query {
         let id = self.ids.next();
         let request = match self.server_handle() {
             Some(cont_id) => Request::Execute {
-                id: id.clone(),
+                id,
                 cont_id: cont_id.to_owned(),
                 parameters: params,
                 rows: Some(page_size),
                 terse,
             },
             None => Request::PrepareSqlExecute {
-                id: id.clone(),
+                id,
                 sql: self.sql.clone(),
                 parameters: params.map(|p| vec![p]),
                 rows: Some(page_size),
                 terse,
             },
         };
-        let resp = self.handle.send(request).await?;
-        match resp {
-            Response::QueryResult(q) if q.id == id => {
-                Ok(Rows::new(q, self.handle.clone(), page_size))
-            }
-            Response::Error(e) => Err(crate::job_helpers::server_error(e)),
-            ref other => Err(crate::job_helpers::unexpected(other)),
-        }
+        Rows::execute(self.handle.clone(), request, page_size).await
     }
 
     /// Execute the prepared statement once per parameter set in `batches`.
     /// Returns one [`Rows`] per execution.
     ///
-    /// Sequential: N round-trips. For one `prepare_sql_execute` with 2-D
-    /// `parameters`, use [`Query::execute_sets`].
+    /// Executions run sequentially. Each one-shot statement also requires a
+    /// close acknowledgment. To send all sets in one `prepare_sql_execute`
+    /// request, use [`Query::execute_sets`].
     ///
     /// The first execution failure is returned as `Err`; results from
     /// previously-completed executions in this call are not returned
@@ -462,8 +620,8 @@ impl Query {
     /// An empty outer list is [`Error::Protocol`]
     /// ([`crate::ProtocolError::EmptyParameterSets`]) and is not sent.
     ///
-    /// [`Query::execute_batch`] stays sequential (N round-trips, N
-    /// [`Rows`]). Do not use that for a one-shot batch.
+    /// [`Query::execute_batch`] executes each set sequentially and returns
+    /// one [`Rows`] per execution.
     ///
     /// # Errors
     ///
@@ -503,27 +661,20 @@ impl Query {
         let terse = opts.terse_on_wire();
         let id = self.ids.next();
         let request = Request::PrepareSqlExecute {
-            id: id.clone(),
+            id,
             sql: self.sql.clone(),
             parameters: Some(parameters),
             rows: Some(page_size),
             terse,
         };
-        let resp = self.handle.send(request).await?;
-        match resp {
-            Response::QueryResult(q) if q.id == id => {
-                Ok(Rows::new(q, self.handle.clone(), page_size))
-            }
-            Response::Error(e) => Err(crate::job_helpers::server_error(e)),
-            ref other => Err(crate::job_helpers::unexpected(other)),
-        }
+        Rows::execute(self.handle.clone(), request, page_size).await
     }
 }
 
 impl Drop for Query {
     fn drop(&mut self) {
         // Best-effort sqlclose only when the daemon gave us a handle.
-        // Live prepare acks with no `cont_id` never opened a cursor.
+        // Bare prepare acks were already closed before returning the Query.
         if let Some(cont_id) = self.cont_id.take().filter(|c| !c.is_empty()) {
             spawn_close(self.handle.clone(), cont_id);
         }
@@ -532,9 +683,8 @@ impl Drop for Query {
 
 /// Issue a fire-and-forget `sqlclose` for `cont_id` on `handle`.
 ///
-/// Shared between `Drop for Query`, `Drop for Rows`, and the inner
-/// `Drop for StreamState` so every cursor-owning destructor uses the
-/// same id format and runtime guard.
+/// Used for ordinary partial results and explicit reusable Query handles.
+/// One-shot prepared statements use the acknowledged close in Cursor.
 ///
 /// If the originating `Job` has already been dropped, the dispatcher's
 /// mpsc receiver is gone — `handle.send(SqlClose)` returns
@@ -561,13 +711,16 @@ pub(crate) fn spawn_close(handle: DispatcherHandle, cont_id: String) {
 /// Additional pages are fetched lazily on demand by [`Rows::stream`] via
 /// `sqlmore`.
 ///
-/// Like [`Query`], `Rows` is `!Clone` — it owns the server-side result-set
-/// state. Dropping a fully-consumed `Rows` (the server set `is_done`) does
-/// not issue a close; dropping a partially-consumed one issues a
-/// best-effort `sqlclose` to release the server-side cursor. Once
-/// [`Rows::stream`] is called the cursor moves into the returned stream's
-/// state, and the same best-effort `sqlclose` fires if the stream is
-/// dropped before exhaustion.
+/// A one-shot prepared statement remains allocated on the daemon even
+/// after the last page. The client waits for an acknowledged `sqlclose`
+/// before returning a complete first page or yielding a final fetched page.
+/// A failed close retires the connection. The SQL may already have run,
+/// so a cleanup error alone is insufficient reason to repeat the operation.
+/// An earlier SQL error takes precedence over a cleanup error.
+///
+/// Dropping a partial result or cancelling a fetch transfers one-shot
+/// cleanup to a background task. Ordinary SQL cursors close on EOF and
+/// reusable handles stay with their [`Query`].
 ///
 /// # Example
 ///
@@ -601,31 +754,27 @@ pub(crate) fn spawn_close(handle: DispatcherHandle, cont_id: String) {
 pub struct Rows {
     /// The first page of rows from the initial SQL response.
     inner: QueryResult,
-    /// Cloned dispatcher handle for issuing `sqlmore` / `sqlclose`.
-    handle: DispatcherHandle,
-    /// Page size used on the opening execute; reused for `sqlmore`.
+    cursor: Cursor,
     page_size: u32,
-    /// Cursor for `sqlmore` / `sqlclose`. Opening request `id` per
-    /// PROTOCOL.md; `None` when the first page is already done or after
-    /// ownership moves into [`Rows::stream`].
-    cursor: Option<String>,
 }
 
 impl Rows {
-    /// Create a new `Rows` from the initial [`QueryResult`] and a clone of
-    /// the connection's [`DispatcherHandle`].
-    pub(crate) fn new(inner: QueryResult, handle: DispatcherHandle, page_size: u32) -> Self {
-        let cursor = if inner.is_done {
-            None
-        } else {
-            inner.cursor_handle().map(str::to_owned)
-        };
-        Self {
+    pub(crate) async fn execute(
+        handle: DispatcherHandle,
+        request: Request,
+        page_size: u32,
+    ) -> crate::Result<Self> {
+        let mut cursor = Cursor::new(handle);
+        let inner = cursor.page(request).await?;
+        Ok(Self {
             inner,
-            handle,
-            page_size,
             cursor,
-        }
+            page_size,
+        })
+    }
+
+    pub(crate) fn first_page(&self) -> &QueryResult {
+        &self.inner
     }
 
     /// `true` when the daemon reported the cursor is exhausted.
@@ -861,13 +1010,11 @@ impl Rows {
     /// Follow-up `sqlmore` uses the same page size as the opening execute.
     /// `sqlmore` is skipped when `is_done` is set.
     ///
-    /// Dropping the stream mid-fetch cancels the in-flight `sqlmore` future.
-    /// The dispatcher will silently discard the response when it arrives —
-    /// no resource leak occurs. The stream's internal `Drop` then issues a
-    /// best-effort `sqlclose` for the cursor (no `await`, no panic, no
-    /// runtime requirement); if the originating [`crate::Job`] has already
-    /// been dropped the close is dropped too and the daemon's idle timer
-    /// reaps the cursor.
+    /// Dropping a stream mid-fetch transfers pending one-shot cleanup to
+    /// the originating runtime. It allows five seconds for any outstanding
+    /// response and the close acknowledgment combined. If either is missing,
+    /// the client closes the connection. Other partial result sets receive
+    /// a best-effort cursor close.
     ///
     /// If the server returns an empty page **without** setting `is_done`, the
     /// stream yields [`Error::Internal`] and halts — this indicates a daemon
@@ -898,27 +1045,15 @@ impl Rows {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn stream(mut self) -> impl futures::Stream<Item = crate::Result<Row>> {
+    pub fn stream(self) -> impl futures::Stream<Item = crate::Result<Row>> {
         use futures::stream::unfold;
-
-        // We own the cursor through `self.cursor`, but we cannot move fields
-        // out of `self` because `Rows` has a `Drop` impl. Instead:
-        //  * `take()` the cursor (leaves `None`) so `Drop for Rows` no-ops when `self` drops at the
-        //    end of this function — ownership has transferred to `StreamState`.
-        //  * `take()` the data Vec (leaves an empty Vec) so we don't clone the first page.
-        //  * `clone()` the dispatcher handle (cheap — Arc<…> internally).
-        let cursor = self.cursor.take();
-        let data = std::mem::take(&mut self.inner.data);
-        let handle = self.handle.clone();
-        let ids = Arc::new(IdAllocator::new());
 
         unfold(
             StreamState {
-                rows: data.into_iter(),
-                cont_id: cursor,
+                rows: self.inner.data.into_iter(),
+                cursor: self.cursor,
                 done: self.inner.is_done,
-                handle,
-                ids,
+                ids: Arc::new(IdAllocator::new()),
                 page_size: self.page_size,
             },
             |mut state| async move {
@@ -928,40 +1063,22 @@ impl Rows {
                 if state.done {
                     return None;
                 }
-                let cont_id = match &state.cont_id {
-                    Some(c) if !c.is_empty() => c.clone(),
-                    _ => return None,
+                let request = Request::SqlMore {
+                    id: state.ids.next(),
+                    cont_id: state.cursor.opening.clone()?,
+                    rows: state.page_size,
                 };
-                let id = state.ids.next();
-                let resp = state
-                    .handle
-                    .send(Request::SqlMore {
-                        id: id.clone(),
-                        cont_id,
-                        rows: state.page_size,
-                    })
-                    .await;
-                match resp {
-                    Ok(Response::QueryResult(q)) if q.id == id => {
+                match state.cursor.page(request).await {
+                    Ok(q) => {
                         state.rows = q.data.into_iter();
                         state.done = q.is_done;
-                        // Keep the opening request id. sqlmore replies echo
-                        // the *new* request id, which is not the cursor.
                         if let Some(row_data) = state.rows.next() {
                             Some((Ok(Row::from_map(row_data)), state))
                         } else if state.done {
                             None
                         } else {
-                            // Empty page without is_done is a daemon bug. Issue a best-effort
-                            // close so the server-side cursor doesn't leak waiting for the idle
-                            // timer, then surface Error::Internal and terminate the stream —
-                            // set done = true so a careless caller who polls again gets None
-                            // instead of repeatedly re-issuing sqlmore against the same
-                            // misbehaving cursor.
-                            if let Some(cid) = state.cont_id.take() {
-                                spawn_close(state.handle.clone(), cid);
-                            }
                             state.done = true;
+                            let _ = state.cursor.close().await;
                             Some((
                                 Err(Error::Internal(
                                     "server returned empty page without is_done".into(),
@@ -970,14 +1087,10 @@ impl Rows {
                             ))
                         }
                     }
-                    Ok(Response::Error(e)) => {
-                        Some((Err(crate::job_helpers::server_error(e)), state))
+                    Err(e) => {
+                        state.done = true;
+                        Some((Err(e), state))
                     }
-                    // Defensive catch-all: the dispatcher routes responses by id, so a
-                    // mismatched-id QueryResult or any other variant arriving here would
-                    // indicate a dispatcher routing bug. Surface as Error::Protocol.
-                    Ok(other) => Some((Err(crate::job_helpers::unexpected(&other)), state)),
-                    Err(e) => Some((Err(e), state)),
                 }
             },
         )
@@ -1131,22 +1244,6 @@ impl Rows {
     pub async fn into_dynamic(self) -> crate::Result<Vec<Row>> {
         use futures::TryStreamExt;
         self.stream().try_collect().await
-    }
-}
-
-impl Drop for Rows {
-    fn drop(&mut self) {
-        // Best-effort sqlclose for the server-side cursor when the user
-        // drops `Rows` *without* having called `stream()` /
-        // `into_typed()` / `into_dynamic()` (each of which transfers
-        // ownership of the cursor into a `StreamState`).
-        //
-        // Skip when the first page was already done (`cursor` is `None`)
-        // — the server released the cursor. Skip after `stream()` which
-        // `take()`s `cursor`.
-        if let Some(cont_id) = self.cursor.take() {
-            spawn_close(self.handle.clone(), cont_id);
-        }
     }
 }
 

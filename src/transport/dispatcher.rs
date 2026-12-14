@@ -73,6 +73,8 @@ struct Outbound {
 #[derive(Clone, Debug)]
 pub(crate) struct DispatcherHandle {
     tx: mpsc::Sender<Outbound>,
+    task: tokio::task::AbortHandle,
+    pub(crate) runtime: tokio::runtime::Handle,
 }
 
 impl DispatcherHandle {
@@ -81,12 +83,26 @@ impl DispatcherHandle {
         self.tx.closed().await;
     }
 
+    /// Closed jobs must go through pool recycling before further dispatch.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Fail closed if the daemon cannot confirm resource disposal.
+    pub(crate) async fn retire(&self) {
+        self.task.abort();
+        self.closed().await;
+    }
+
     /// Send a `Request`. Returns a future that resolves once the matching
     /// `Response` arrives. Dropping the future is cancellation-safe: the
     /// pending entry is removed when the receiver drops; any response
     /// that arrives after is silently discarded.
     pub(crate) async fn send(&self, request: Request) -> crate::Result<Response> {
-        self.send_inner(request, None).await
+        self.enqueue(request, None)
+            .await?
+            .await
+            .map_err(|_| Error::from(TransportError::Closed))?
     }
 
     /// Also return the correlated original frame for exact numeric checks.
@@ -96,16 +112,22 @@ impl DispatcherHandle {
         request: Request,
     ) -> crate::Result<(Response, Bytes)> {
         let (tx, rx) = oneshot::channel();
-        let response = self.send_inner(request, Some(tx)).await?;
+        let response = self
+            .enqueue(request, Some(tx))
+            .await?
+            .await
+            .map_err(|_| Error::from(TransportError::Closed))??;
         let bytes = rx.await.map_err(|_| Error::from(TransportError::Closed))?;
         Ok((response, bytes))
     }
 
-    async fn send_inner(
+    /// Split queue admission from waiting so a cancelled SQL operation
+    /// can transfer the pending reply to its cleanup task.
+    pub(crate) async fn enqueue(
         &self,
         request: Request,
         frame: Option<oneshot::Sender<Bytes>>,
-    ) -> crate::Result<Response> {
+    ) -> crate::Result<oneshot::Receiver<crate::Result<Response>>> {
         let id = request_id(&request).to_string();
         let kind = pending_kind(&request);
         let bytes = serde_json::to_vec(&request)
@@ -124,9 +146,7 @@ impl DispatcherHandle {
             .await
             .map_err(|_| Error::from(TransportError::Closed))?;
 
-        reply_rx
-            .await
-            .map_err(|_| Error::from(TransportError::Closed))?
+        Ok(reply_rx)
     }
 }
 
@@ -155,8 +175,12 @@ impl Dispatcher {
     pub(crate) fn spawn(transport: BoxedTransport, in_flight: Arc<AtomicU32>) -> Self {
         // Bounded queue; back-pressure protects against runaway senders.
         let (tx, rx) = mpsc::channel::<Outbound>(SEND_QUEUE_CAPACITY);
-        let handle = DispatcherHandle { tx };
         let join = tokio::spawn(run(transport, rx, in_flight));
+        let handle = DispatcherHandle {
+            tx,
+            task: join.abort_handle(),
+            runtime: tokio::runtime::Handle::current(),
+        };
         Self { handle, join }
     }
 }
@@ -300,11 +324,22 @@ fn response_id(response: &Response) -> &str {
     }
 }
 
+/// Aborting the dispatcher drops every pending reply sender without going
+/// through the normal transport drain. No request survives task exit.
+struct ClearInFlight<'a>(&'a AtomicU32);
+
+impl Drop for ClearInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 async fn run(
     mut transport: BoxedTransport,
     mut rx: mpsc::Receiver<Outbound>,
     in_flight: Arc<AtomicU32>,
 ) {
+    let _clear = ClearInFlight(&in_flight);
     let mut pending: HashMap<String, Pending> = HashMap::new();
 
     loop {
@@ -369,9 +404,9 @@ async fn run(
                                 let id = response_id(&response).to_owned();
                                 if let Some(slot) = pending.remove(&id) {
                                     in_flight.fetch_sub(1, Ordering::Relaxed);
-                                    // Only an untagged live success can stand in for a close ack.
+                                    // Only an untagged live success can stand in for a prepare or close ack.
                                     // A tagged pong carries no success flag after decoding.
-                                    let response = if slot.kind == PendingKind::SqlClose
+                                    let response = if matches!(slot.kind, PendingKind::SqlClose | PendingKind::PrepareSql)
                                         && value.get("type").is_some()
                                     {
                                         response
@@ -766,6 +801,278 @@ mod tests {
             cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Option<Self::Item>> {
             self.in_rx.poll_recv(cx)
+        }
+    }
+
+    #[test]
+    fn test_rows_preserves_unwind_safety() {
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_unwind_safe::<crate::Rows>();
+    }
+
+    // Exercise the real dispatcher and cursor owner without network timing.
+    // Paused time makes a missing close or an ignored timeout deterministic.
+    struct StatementPeer {
+        dispatcher: Dispatcher,
+        in_flight: Arc<AtomicU32>,
+        sent: mpsc::UnboundedReceiver<Bytes>,
+        replies: mpsc::UnboundedSender<Result<Bytes, TransportError>>,
+    }
+
+    impl StatementPeer {
+        fn new() -> Self {
+            let (out_tx, sent) = mpsc::unbounded_channel();
+            let (replies, in_rx) = mpsc::unbounded_channel();
+            let in_flight = Arc::new(AtomicU32::new(0));
+            let dispatcher = Dispatcher::spawn(
+                Box::pin(ChannelTransport { out_tx, in_rx }),
+                Arc::clone(&in_flight),
+            );
+            Self {
+                dispatcher,
+                in_flight,
+                sent,
+                replies,
+            }
+        }
+
+        async fn open() -> (Self, JoinHandle<crate::Result<crate::Rows>>) {
+            let mut peer = Self::new();
+            let request = Request::PrepareSqlExecute {
+                id: "opening".into(),
+                sql: "VALUES (?)".into(),
+                parameters: Some(vec![vec![serde_json::json!(1)]]),
+                rows: Some(1),
+                terse: None,
+            };
+            let execute = tokio::spawn(crate::Rows::execute(peer.dispatcher.handle(), request, 1));
+            assert_eq!(peer.read("prepare_sql_execute").await["id"], "opening");
+            (peer, execute)
+        }
+
+        async fn read(&mut self, kind: &str) -> serde_json::Value {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), self.sent.recv())
+                .await
+                .expect("missing request")
+                .expect("dispatcher closed");
+            let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["type"], kind);
+            if matches!(kind, "sqlmore" | "sqlclose") {
+                assert_eq!(request["cont_id"], "opening");
+                assert_ne!(request["id"], "opening");
+            }
+            request
+        }
+
+        fn reply(&self, value: &serde_json::Value) {
+            self.replies
+                .send(Ok(Bytes::from(value.to_string())))
+                .unwrap();
+        }
+
+        async fn verify_reuse(&mut self) {
+            let handle = self.dispatcher.handle();
+            let ping =
+                tokio::spawn(async move { handle.send(Request::Ping { id: "next".into() }).await });
+            self.read("ping").await;
+            self.reply(&serde_json::json!({"id":"next","success":true}));
+            assert!(matches!(ping.await.unwrap(), Ok(Response::Pong { .. })));
+            assert!(self.sent.try_recv().is_err(), "extra request after cleanup");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_reusable_handle_closes_only_on_query_drop() {
+        use serde_json::json;
+
+        let mut peer = StatementPeer::new();
+        let prepare = tokio::spawn(crate::Query::prepare(
+            peer.dispatcher.handle(),
+            Arc::default(),
+            "VALUES 1".into(),
+        ));
+        let request = peer.read("prepare_sql").await;
+        peer.reply(&json!({"id":request["id"],"success":true,"cont_id":"opening"}));
+        let query = Arc::new(prepare.await.unwrap().unwrap());
+
+        for _ in 0..2 {
+            let reusable = Arc::clone(&query);
+            let execute = tokio::spawn(async move { reusable.execute().await });
+            let request = peer.read("execute").await;
+            assert_eq!(request["cont_id"], "opening");
+            peer.reply(&json!({"id":request["id"],"success":true,"data":[{"n":1}],"is_done":true}));
+            drop(execute.await.unwrap().unwrap());
+            peer.verify_reuse().await;
+        }
+
+        drop(query);
+        let close = peer.read("sqlclose").await;
+        peer.reply(&json!({"id":close["id"],"success":true}));
+        peer.verify_reuse().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_prepare_rejects_tagged_pong_and_preserves_sql_failure() {
+        use serde_json::json;
+        for tagged in [true, false] {
+            let mut peer = StatementPeer::new();
+            let prepare = tokio::spawn(crate::Query::prepare(
+                peer.dispatcher.handle(),
+                Arc::default(),
+                "VALUES 1".into(),
+            ));
+            let opening = peer.read("prepare_sql").await;
+            let failure = if tagged {
+                json!({"id":opening["id"],"success":false,"type":"pong"})
+            } else {
+                json!({"id":opening["id"],"success":false,"sql_state":"42000","data":[]})
+            };
+            peer.reply(&failure);
+            let frame = peer.sent.recv().await.unwrap();
+            let close: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(close["type"], "sqlclose");
+            assert_eq!(close["cont_id"], opening["id"]);
+            peer.reply(&json!({"id":close["id"],"success":true}));
+            let err = prepare.await.unwrap().unwrap_err();
+            if tagged {
+                assert!(matches!(err, Error::Protocol(_)));
+            } else {
+                assert!(matches!(err,Error::Server(e) if e.sqlstate.as_deref()==Some("42000")));
+            }
+            peer.verify_reuse().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_failed_fetch_closes_and_terminates_stream() {
+        use serde_json::json;
+        let (mut peer, execute) = StatementPeer::open().await;
+        peer.reply(&json!({"id":"opening","success":true,"is_done":false,"data":[{"n":1}]}));
+        let stream = execute.await.unwrap().unwrap().stream();
+        let collect = tokio::spawn(stream.collect::<Vec<_>>());
+        let more = peer.read("sqlmore").await;
+        peer.reply(&json!({"id":more["id"],"success":false,"sql_state":"22012","data":[]}));
+        let close = peer.read("sqlclose").await;
+        peer.reply(&json!({"id":close["id"],"success":true}));
+        let rows = collect.await.unwrap();
+        assert!(
+            matches!(rows.as_slice(), [Ok(_),Err(Error::Server(e))] if e.sqlstate.as_deref()==Some("22012"))
+        );
+        peer.verify_reuse().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_final_page_waits_for_its_close_ack() {
+        use serde_json::json;
+        let (mut peer, execute) = StatementPeer::open().await;
+        peer.reply(&json!({"id":"opening","success":true,"is_done":false,"data":[{"n":1}]}));
+        let collect = tokio::spawn(execute.await.unwrap().unwrap().into_dynamic());
+        let more = peer.read("sqlmore").await;
+        peer.reply(&json!({"id":more["id"], "success":true, "is_done":true, "data":[{"n":2}]}));
+        let close = peer.read("sqlclose").await;
+        assert!(!collect.is_finished(), "must wait for positive close ack");
+        peer.reply(&json!({"id":close["id"],"success":true}));
+        let rows = collect.await.unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].get::<i32>("n").unwrap(), 2);
+        peer.verify_reuse().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_refused_close_preserves_sql_error_and_retires_job() {
+        use serde_json::json;
+        let (mut peer, execute) = StatementPeer::open().await;
+        peer.reply(&json!({"id":"opening","success":false,"sql_state":"22012","sql_rc":-802}));
+        let close = peer.read("sqlclose").await;
+        assert!(!execute.is_finished());
+        peer.reply(&json!({"id":close["id"],"success":false}));
+        let Err(Error::Server(error)) = execute.await.unwrap() else {
+            panic!("SQL error lost")
+        };
+        assert_eq!(error.sqlstate.as_deref(), Some("22012"));
+        assert_eq!(error.sqlcode, Some(-802));
+        assert!(peer.dispatcher.handle().tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_unconfirmed_close_never_returns_success_or_replays() {
+        use serde_json::json;
+        for reply in [
+            json!({"id":"wrong","success":true}),
+            json!({"id":"close-opening"}),
+            json!({"type":"sql_closed","id":"close-opening","success":"true"}),
+            json!({"type":"pong","id":"close-opening"}),
+            json!({"id":"close-opening","success":false}),
+        ] {
+            let (mut peer, execute) = StatementPeer::open().await;
+            peer.reply(
+                &json!({"id":"opening","success":true,"has_results":false,"update_count":1}),
+            );
+            peer.read("sqlclose").await;
+            peer.reply(&reply);
+            assert!(matches!(execute.await.unwrap(), Err(Error::Transport(_))));
+            assert!(peer.dispatcher.handle().tx.is_closed());
+            assert!(peer.sent.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_close_timeout_fails_other_waiters_and_resets_in_flight() {
+        use serde_json::json;
+        let (mut peer, execute) = StatementPeer::open().await;
+        peer.reply(&json!({"id":"opening","success":true,"data":[],"is_done":true}));
+        peer.read("sqlclose").await;
+        let handle = peer.dispatcher.handle();
+        let ping =
+            tokio::spawn(async move { handle.send(Request::Ping { id: "other".into() }).await });
+        peer.read("ping").await;
+        assert_eq!(peer.in_flight.load(Ordering::Relaxed), 2);
+        assert!(matches!(execute.await.unwrap(), Err(Error::Transport(_))));
+        assert!(matches!(ping.await.unwrap(), Err(Error::Transport(_))));
+        assert_eq!(peer.in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_early_drop_and_cancelled_fetch_close_once() {
+        use serde_json::json;
+        for fetch in [false, true] {
+            let (mut peer, execute) = StatementPeer::open().await;
+            peer.reply(&json!({"id":"opening","success":true,"is_done":false,"data":[{"n":1}]}));
+            let rows = execute.await.unwrap().unwrap();
+            if fetch {
+                let collect = tokio::spawn(rows.into_dynamic());
+                let more = peer.read("sqlmore").await;
+                collect.abort();
+                assert!(collect.await.unwrap_err().is_cancelled());
+                peer.reply(&json!({"id":more["id"], "success":true,"data":[],"is_done":true}));
+            } else {
+                drop(rows);
+            }
+            let close = peer.read("sqlclose").await;
+            peer.reply(&json!({"id":close["id"],"success":true}));
+            peer.verify_reuse().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_statement_cancellation_before_and_during_close() {
+        use serde_json::json;
+        for before_reply in [true, false] {
+            let (mut peer, execute) = StatementPeer::open().await;
+            if before_reply {
+                execute.abort();
+                tokio::task::yield_now().await;
+                assert!(peer.sent.try_recv().is_err(), "close overtook opening");
+                // A malformed late response must not redirect cleanup to another handle.
+                peer.reply(&json!({"id":"opening","success":true,"cont_id":"unrelated"}));
+            } else {
+                peer.reply(&json!({"id":"opening","success":true,"is_done":true,"data":[]}));
+            }
+            let close = peer.read("sqlclose").await;
+            execute.abort();
+            assert!(execute.await.unwrap_err().is_cancelled());
+            peer.reply(&json!({"id":close["id"],"success":true}));
+            peer.verify_reuse().await;
         }
     }
 

@@ -62,9 +62,10 @@ pub(super) async fn resolve(
         rows: Some(2),
         terse: None,
     };
-    let Ok(Ok(Response::QueryResult(q))) = timeout(limit, job.send(request)).await else {
+    let Ok(Ok(rows)) = timeout(limit, crate::Rows::execute(job.handle(), request, 2)).await else {
         return Err(UNVERIFIED.into());
     };
+    let q = rows.first_page();
     if q.id != id || !q.success || !q.has_results || !q.is_done || q.data.len() != 1 {
         return Err(UNVERIFIED.into());
     }

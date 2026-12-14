@@ -38,6 +38,7 @@ async fn catalog(peer: &mut Peer, file: &str) {
         "data":[{"SYSTEM_TABLE_NAME":file}]}),
     )
     .await;
+    peer.acknowledge(&req).await;
 }
 
 async fn command(peer: &mut Peer, expected: &str) {
