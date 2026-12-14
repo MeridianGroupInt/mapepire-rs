@@ -121,7 +121,7 @@ pub(super) async fn fixture<const JOBS: usize>(
 pub(super) async fn configured<const JOBS: usize>(
     configure: impl FnOnce(DaemonServer) -> RecordLockPoolBuilder,
 ) -> (RecordLockPool, [Peer; JOBS]) {
-    let (building, peers) = building(configure).await;
+    let (_, building, peers) = building(configure).await;
     let pool = timeout(LIMIT, building)
         .await
         .expect("owner setup deadline")
@@ -132,6 +132,7 @@ pub(super) async fn configured<const JOBS: usize>(
 pub(super) async fn building<const JOBS: usize>(
     configure: impl FnOnce(DaemonServer) -> RecordLockPoolBuilder,
 ) -> (
+    mapepire::RecordLockStartup,
     tokio::task::JoinHandle<mapepire::Result<RecordLockPool>>,
     [Peer; JOBS],
 ) {
@@ -173,7 +174,8 @@ pub(super) async fn building<const JOBS: usize>(
         }
         peers.try_into().unwrap_or_else(|_| unreachable!())
     };
-    let pool = tokio::spawn(builder.build());
+    let (startup, build) = builder.build_tracked();
+    let pool = tokio::spawn(build);
     let peers = timeout(LIMIT, accept).await.expect("handshake deadline");
-    (pool, peers)
+    (startup, pool, peers)
 }

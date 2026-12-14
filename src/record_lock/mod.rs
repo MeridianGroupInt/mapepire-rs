@@ -1,19 +1,24 @@
 //! Dedicated positioned cursors for independent record release.
 mod builder;
 mod decimal;
+mod evidence;
 mod key;
 mod native_wait;
 mod owner;
 mod projection;
-use key::Key;
-pub use key::{LockColumn, LockValue};
-pub use projection::LockProjection;
 mod queue;
+mod startup;
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use builder::RecordLockPoolBuilder;
+pub use evidence::{RecordLockAttempt, RecordLockOwner, RecordLockStatus};
+use key::Key;
+pub use key::{LockColumn, LockValue};
+pub use projection::LockProjection;
+pub use startup::RecordLockStartup;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
@@ -40,6 +45,7 @@ use crate::{DaemonServer, RecordLockError as Failure, Result, Row};
 /// # }
 /// ```
 pub struct RecordLockPool {
+    pool: Arc<str>,
     columns: Arc<[LockColumn]>,
     reserved: Option<Key>,
     inbox: std::sync::Weak<queue::Queue>,
@@ -50,11 +56,13 @@ pub struct RecordLockPool {
 
 // Ownership spans admission through acknowledged close, even after cancellation.
 struct Claim {
+    attempt: RecordLockAttempt,
     key: Key,
     keys: Arc<Mutex<HashSet<Key>>>,
 }
 impl Drop for Claim {
     fn drop(&mut self) {
+        self.attempt.finish();
         if let Ok(mut keys) = self.keys.lock() {
             keys.remove(&self.key);
         }
@@ -163,17 +171,77 @@ impl RecordLockPool {
     /// # }
     /// ```
     pub async fn acquire_key(&self, values: &[LockValue]) -> Result<RecordLock> {
+        self.acquire_key_tracked(values).1.await
+    }
+
+    /// Prepare a lazy integer acquisition with an independent evidence handle.
+    /// The future has the same errors and deadline as [`Self::acquire`].
+    ///
+    /// ```no_run
+    /// # async fn example(pool: &mapepire::RecordLockPool) -> mapepire::Result<()> {
+    /// let (attempt, acquire) = pool.acquire_tracked(42);
+    /// let lock = acquire.await?;
+    /// lock.release().await?;
+    /// assert_eq!(attempt.settled().await, mapepire::RecordLockStatus::Closed);
+    /// # Ok(()) }
+    /// ```
+    pub fn acquire_tracked(
+        &self,
+        key: i32,
+    ) -> (
+        RecordLockAttempt,
+        impl Future<Output = Result<RecordLock>> + '_,
+    ) {
+        let (attempt, cancel) = self.prepare();
+        (attempt, async move {
+            self.acquire_inner(&[LockValue::integer(key)], cancel).await
+        })
+    }
+
+    /// Prepare a lazy ordered-key acquisition. Keep the first value across timeouts
+    /// and cancellation. Only polling the second value starts admission.
+    /// Errors are identical to [`Self::acquire_key`].
+    ///
+    /// ```no_run
+    /// # async fn example(pool: &mapepire::RecordLockPool) {
+    /// let key = [mapepire::LockValue::character("007")];
+    /// let (attempt, acquire) = pool.acquire_key_tracked(&key);
+    /// drop(acquire);
+    /// assert_eq!(attempt.status(), mapepire::RecordLockStatus::NotSent);
+    /// # }
+    /// ```
+    pub fn acquire_key_tracked<'a>(
+        &'a self,
+        values: &'a [LockValue],
+    ) -> (
+        RecordLockAttempt,
+        impl Future<Output = Result<RecordLock>> + 'a,
+    ) {
+        let (attempt, cancel) = self.prepare();
+        (attempt, self.acquire_inner(values, cancel))
+    }
+
+    fn prepare(&self) -> (RecordLockAttempt, evidence::Cancel) {
+        let attempt = RecordLockAttempt::new(self.pool.clone(), None);
+        (attempt.clone(), evidence::Cancel(attempt))
+    }
+
+    async fn acquire_inner(
+        &self,
+        values: &[LockValue],
+        cancel: evidence::Cancel,
+    ) -> Result<RecordLock> {
         let deadline = Instant::now() + self.acquire;
         let key = Key::new(&self.columns, values)?;
         if Some(&key) == self.reserved.as_ref() {
             return Err(Failure::InvalidKey.into());
         }
         // Only live owners retain the queue. Last-owner loss wakes every waiter.
-        let rx = self
-            .inbox
-            .upgrade()
-            .ok_or(Failure::Lost)?
-            .enqueue(key, deadline)?;
+        let rx =
+            self.inbox
+                .upgrade()
+                .ok_or(Failure::Lost)?
+                .enqueue(key, deadline, cancel.0.clone())?;
         let lock = timeout_at(deadline, rx)
             .await
             .map_err(|_| Failure::Timeout)?
@@ -224,6 +292,7 @@ struct Close {
 /// ```
 #[must_use = "dropping the handle schedules release"]
 pub struct RecordLock {
+    attempt: RecordLockAttempt,
     row: Row,
     id: Option<String>,
     closes: mpsc::UnboundedSender<Close>,
@@ -232,6 +301,20 @@ pub struct RecordLock {
 }
 
 impl RecordLock {
+    /// Retain the opening evidence through release, drop or owner loss.
+    ///
+    /// ```no_run
+    /// # async fn inspect(lock: mapepire::RecordLock) {
+    /// let attempt = lock.attempt();
+    /// drop(lock);
+    /// let result = attempt.settled().await;
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn attempt(&self) -> RecordLockAttempt {
+        self.attempt.clone()
+    }
+
     /// Opening snapshot. Reading it never advances the cursor.
     ///
     /// ```
@@ -280,6 +363,7 @@ impl RecordLock {
     /// ```
     pub async fn release(mut self) -> Result<()> {
         let id = self.id.take().ok_or(Failure::Lost)?;
+        self.attempt.closing();
         let deadline = Instant::now() + self.limit;
         let (done, rx) = oneshot::channel();
         self.closes
@@ -306,6 +390,7 @@ impl RecordLock {
 impl Drop for RecordLock {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
+            self.attempt.closing();
             let _ = self.closes.send(Close {
                 id,
                 done: None,

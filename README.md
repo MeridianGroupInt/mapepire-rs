@@ -276,12 +276,91 @@ are unchanged.
   closes the original request. A retry can see `Duplicate` until cleanup finishes.
 - Await `release()` for a close acknowledgment. Drop schedules best-effort
   cleanup. Watch `lost()` while editing. On disconnect or an uncertain close,
-  discard all affected edits and re-read before retrying. The pool never
-  reconnects or reacquires on your behalf. Rebuild it to restore lost capacity.
+  discard all affected edits. Keep affected keys unavailable until independent
+  clearance. The pool never reconnects or reacquires on your behalf. Rebuilding
+  restores capacity without resolving earlier losses.
 - A second writer can block on your cursor. Releasing before saving leaves
   a race. A reservation keeps work on one job but cannot guarantee commitment
   control. Check effective settings with a rollback test before relying on a
   transaction. There is no atomic transfer or XA enlistment.
+
+#### Tracking an open through cancellation
+
+Keep the attempt outside the deadline. Only polling the acquisition starts
+the clock or queues work. The same pattern works with `acquire_key_tracked`
+for ordered keys. A handle from either ordinary or tracked acquisition also
+exposes `lock.attempt()` before release.
+
+```rust,no_run
+# async fn observe(pool: &mapepire::RecordLockPool) -> (mapepire::Result<()>, mapepire::RecordLockAttempt) {
+use mapepire::RecordLockStatus::{Closed, NotSent};
+use std::time::Duration;
+use tokio::time::timeout;
+
+let (attempt, acquire) = pool.acquire_tracked(42);
+let outcome = match timeout(Duration::from_secs(2), acquire).await {
+    Ok(Ok(lock)) => lock.release().await,
+    Ok(Err(error)) => Err(error),
+    Err(_) => Err(mapepire::RecordLockError::Timeout.into()),
+};
+
+// Return the evidence even if the caller's cleanup budget expires.
+match timeout(Duration::from_secs(10), attempt.settled()).await {
+    Ok(NotSent | Closed) => (outcome, attempt),
+    _ => (Err(mapepire::RecordLockError::Lost.into()), attempt),
+}
+# }
+```
+
+- `status()` reads the latest state. `Pending` includes unpolled and queued
+  work. Cancellation can still prevent dispatch here. `Opening` means the
+  owner committed to sending and a grant is possible. `Held` indicates a
+  positioned cursor. `Closing` includes queued closes and late-grant cleanup.
+- `settled()` waits for a permanent result. `NotSent` rules out dispatch.
+  `Closed` requires a resolved open and matching successful close reply on
+  its original connection. `Unresolved` means confirmation was lost.
+  A wait timeout leaves evidence incomplete. Observation never sends SQL.
+- `builder.build_tracked()` returns `(startup, build)` before connection.
+  Keep `startup` across failure or cancellation. Check `is_finished()` before
+  relying on the list. `owners()` includes each connected slot and any
+  temporary blocker. With native wait, `probes()` has one positioned attempt
+  per connected slot, including the blocker, in the same order. Setup may
+  finish after cancellation. Probe status covers cursors only. Check build
+  and shutdown results separately for override or connection failures.
+- The SDK retains one state per outstanding attempt and at most one startup
+  entry per connection. Clones share state. There is no historical lookup,
+  event queue or durable record. Keep your own complete list, including
+  pending opens. One closed cursor cannot settle another attempt. Treat any
+  missing entry, unobserved outcome or process death as unresolved.
+
+**Independent observation.** Before polling, record `attempt.pool_id()` and
+`attempt.id()` under a unique application run ID. IDs are process-local.
+The latter becomes the opening request ID on dispatch. The owner binds
+before dispatch and remains available after loss. Compare entire owners
+to identify siblings, including their pool, slot and connection generation.
+A queued request can lack an owner. A healthy independent owner retains
+its own evidence.
+
+Use `owner.initial_job()` only with an authorized observer on a separate
+connection. The sensitive handshake name is omitted from evidence debug
+output. While the connection is known live, match the qualified name to
+[`QSYS2.ACTIVE_JOB_INFO`](https://www.ibm.com/docs/en/i/7.5.0?topic=services-active-job-info-table-function).
+Record the internal job ID, active time and prestart reuse count privately.
+General job identity is visible without special authority. Request detailed
+information for active time and reuse, and verify field availability on your
+release. Count `HELD` and `WAITING` separately by job, file, member and
+record using [`QSYS2.RECORD_LOCK_INFO`](https://www.ibm.com/docs/en/i/7.5.0?topic=services-record-lock-info-view).
+The observer needs `*EXECUTE` on the library and `*OBJOPR` and `*READ` on
+the file. Validate visibility with a known control.
+
+Reject missing, ambiguous, stale or partial mappings and observation errors.
+The host views have no SDK generation token and cannot exclude a future
+grant. Neither disconnect, prestart wait (PSRW), a reuse count change,
+empty samples nor a replacement pool proves clearance. There is no supported
+post-disconnect confirmation for the old connection and all pending opens.
+Keep automatic recovery disabled after loss. Require independent confirmation
+of termination of the exact job incarnation and account for all affected
+requests before considering manual recovery.
 
 **Opt-in native record wait (experimental).** Omit `native_record_wait` to
 keep the host's existing setting and ordinary server errors. To opt in,
@@ -348,6 +427,32 @@ and shutdown succeeded. With separate owners the control closed in 63 ms.
 A direct same-file comparison measured 1.150 s on the configured job and
 63.015 s on an untouched job. Repeat these tests under your application
 profile and expected load.
+
+#### Cleanup observations on disposable IBM i tables
+
+An independent connection observed an INTEGER key and two ordered keys
+with two or four alternating CHAR and DECIMAL columns. Each layout passed
+startup with two owners and a blocker. Both waiting probes and the held
+blocker matched their connections. All three closed. A missing verification
+row failed startup with one `Closed` and two `NotSent` results.
+
+| Live case | Observations across the three layouts |
+| --- | --- |
+| Healthy close | Two acknowledged closes, shutdown and zero owner requests by 518–708 ms. A new pool reverified and closed both records. Reused job names had fresh pool, connection and attempt IDs. |
+| Cancel or time out, then grant | With a verified two-second wait, cancellation occurred at 236–474 ms. With a 60-second file wait and no override, timeout occurred at 4.001–4.003 s. In each case the test deliberately paused the client runtime, confirmed a waiting request, released the competitor and observed the late grant on the original job. After resume, that open and a sibling with a dropped release future both reached `Closed` within 214 ms. |
+| Exhaust cleanup budget | With the 60-second file wait, the attempt was still `Opening` at caller timeout. It became `Unresolved` at 9.002 s while the observer still saw `WAITING`. The other owner held and released its cursor. Shutdown reported loss. Three later empty samples left the result unchanged. |
+| Exit without destructors | With only held cursors, owner requests disappeared within 400 ms. With an open pending, one held and one waiting request were still visible 222–296 ms after exit. Both disappeared within 939 ms of unblocking. No automatic retry ran. |
+
+Across six abrupt exits, 12 checks per case over 9.4–10.5 seconds each
+found the same internal job ID and start time, zero remaining owner
+requests and the expected observer control. Some samples showed PSRW
+or a higher reuse count. There were no observed job endings or observer
+errors in those 72 checks. An earlier incomplete late-grant trial was
+repeated on a fresh table and excluded from the timings. A final independent
+check found none of the 22 disposable tables or their requests remaining.
+These timings describe one environment and establish no deadline guarantee.
+The offline TLS tests separately simulate stale replies, dropped close
+acknowledgments and transport loss.
 
 **Host validation.** On IBM i 7.5 with Mapepire 2.5.1, SQL and native writers
 verified selective release with up to 20 held cursors on one job. This is a

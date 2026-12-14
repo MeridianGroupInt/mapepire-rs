@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `RecordLockPool::acquire_tracked`, `acquire_key_tracked` and
+  `RecordLock::attempt` expose connection identity and per-open cleanup
+  evidence across cancellation, timeout, release and owner loss.
+  `RecordLockPoolBuilder::build_tracked` also tracks native-wait probes
+  and the temporary blocker through failed or cancelled startup.
+
 ## [1.3.0] — 2026-12-13
 
 ### Added

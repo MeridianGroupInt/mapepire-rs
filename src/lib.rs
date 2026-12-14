@@ -105,5 +105,6 @@ pub use crate::protocol::{
 };
 pub use crate::query::{ExecuteOptions, OutParameter, Query, Row, Rows};
 pub use crate::record_lock::{
-    LockColumn, LockProjection, LockValue, RecordLock, RecordLockPool, RecordLockPoolBuilder,
+    LockColumn, LockProjection, LockValue, RecordLock, RecordLockAttempt, RecordLockOwner,
+    RecordLockPool, RecordLockPoolBuilder, RecordLockStartup, RecordLockStatus,
 };
