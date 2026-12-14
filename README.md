@@ -12,7 +12,7 @@ Async Rust client SDK for [Mapepire](https://mapepire-ibmi.github.io/) —
 a cloud-friendly access layer for **Db2 for IBM i** that exposes the
 database over TLS-secured `WebSockets`.
 
-> **Status:** **1.3** — SemVer-stable release on [crates.io](https://crates.io/crates/mapepire).
+> **Status:** **1.4** — SemVer-stable release on [crates.io](https://crates.io/crates/mapepire).
 
 Sibling SDKs exist for [Node.js](https://github.com/Mapepire-IBMi/mapepire-js),
 [Python](https://github.com/Mapepire-IBMi/mapepire-python),
@@ -519,7 +519,7 @@ Enable `tracing` and/or `metrics` features for production observability:
 
 ```toml
 [dependencies]
-mapepire = { version = "1.3", features = ["rustls-tls", "tracing", "metrics"] }
+mapepire = { version = "1.4", features = ["rustls-tls", "tracing", "metrics"] }
 tracing-subscriber = "0.3"
 metrics-exporter-prometheus = "0.19"
 ```
@@ -567,6 +567,7 @@ and is **SemVer-stable** — names won't be renamed without a major bump.
 - **v1.1.0** — independently releasable record locks on dedicated Db2 jobs.
 - **v1.2.0** — composite record keys, column projections and improved JSON floating-point round trips.
 - **v1.3.0** — experimental job-scoped record waits verified on a reserved row before pool startup.
+- **v1.4.0** — track record-lock owners and cleanup across cancellation, timeout and connection loss.
 
 ## Documentation
 
